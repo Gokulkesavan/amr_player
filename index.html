@@ -1427,7 +1427,7 @@ function parseSipMessageText(text, kind){
 
   const msg = {
     kind, label, method, statusCode,
-    callId: (headers['call-id'] || [''])[0],
+    callId: (headers['call-id'] || headers['i'] || [''])[0],
     cseq, cseqNum: cseqM ? +cseqM[1] : null,
     from: (headers['from'] || [''])[0],
     to: (headers['to'] || [''])[0],
@@ -1620,53 +1620,130 @@ function correlateRTPToSDP(streams, sdpMedia){
     g.sdpMatch = null;
     g.sdpMatchWhy = '';
     g.sdpCandidates = [];
+    g.sdpMatchConfirmed = false;
+    g.sdpMatchStatus = 'none';
 
+    const exact = [];
     for (const sm of sdpMedia){
-      if (!sm.addr) continue;
-      if (sm.addr.toLowerCase() === g.dst.toLowerCase() && sm.port === g.dport){
-        for (const c of sm.codecs){
-          if (c.pt === g.pt){
-            g.sdpCandidates.push({ sm, codec: c, why: 'dst addr+port+pt' });
-          }
-        }
+      if (!sm.addr || !Number.isFinite(sm.port) || sm.port <= 0) continue;
+      const addr = String(sm.addr).toLowerCase();
+      let why = null;
+
+      if (addr === String(g.dst).toLowerCase() && sm.port === g.dport){
+        why = 'dst addr+port+pt';
+      } else if (addr === String(g.src).toLowerCase() && sm.port === g.sport){
+        why = 'src addr+port+pt';
       }
-      if (sm.addr.toLowerCase() === g.src.toLowerCase() && sm.port === g.sport){
-        for (const c of sm.codecs){
-          if (c.pt === g.pt){
-            g.sdpCandidates.push({ sm, codec: c, why: 'src addr+port+pt' });
-          }
-        }
-      }
-    }
-    if (!g.sdpCandidates.length){
-      for (const sm of sdpMedia){
-        if (sm.port === g.dport || sm.port === g.sport){
-          for (const c of sm.codecs){
-            if (c.pt === g.pt){
-              g.sdpCandidates.push({ sm, codec: c, why: 'port+pt (no addr match)' });
-            }
-          }
-        }
+      if (!why) continue;
+
+      for (const codec of (sm.codecs || [])){
+        if (codec.pt !== g.pt) continue;
+        exact.push({
+          sm, codec, why,
+          callId: sm.callId || (sm.sip && sm.sip.callId) || '',
+          ts: sm.sip && sm.sip.ts
+        });
       }
     }
-    if (!g.sdpCandidates.length){
-      for (const sm of sdpMedia){
-        for (const c of sm.codecs){
-          if (c.pt === g.pt){
-            g.sdpCandidates.push({ sm, codec: c, why: 'pt only' });
-          }
-        }
+
+    if (exact.length){
+      g.sdpCandidates = exact;
+
+      // Only SDP observed by the first RTP packet can describe this stream.
+      // Later dialogs that happen to reuse the same tuple must not make an
+      // already-started stream ambiguous.
+      const prior = exact.filter(c =>
+        Number.isFinite(c.ts) && Number.isFinite(g.firstTs) && c.ts <= g.firstTs);
+      if (!prior.length){
+        g.sdpMatchStatus = 'not-active-at-first-packet';
+        continue;
       }
-    }
-    if (g.sdpCandidates.length){
-      const rank = w => w === 'dst addr+port+pt' ? 0 : w === 'src addr+port+pt' ? 1 : w === 'port+pt (no addr match)' ? 2 : 3;
-      g.sdpCandidates.sort((a, b) => rank(a.why) - rank(b.why));
-      g.sdpMatch = g.sdpCandidates[0];
+
+      // RTP carries no SIP Call-ID. If multiple dialogs advertised the same
+      // exact media endpoint/PT before this stream began, the packet stream
+      // cannot be attributed safely to one dialog from these fields alone.
+      const callIds = new Set(prior.map(c => c.callId).filter(Boolean));
+      if (prior.some(c => !c.callId)){
+        g.sdpMatchStatus = 'missing-call-id';
+        continue;
+      }
+      if (callIds.size !== 1){
+        g.sdpMatchStatus = 'ambiguous';
+        continue;
+      }
+
+      // Within the one identifiable dialog, the latest preceding SDP is
+      // the active candidate (offer/answer or re-INVITE).
+      const latestTs = Math.max(...prior.map(c => c.ts));
+      const latest = prior.filter(c => c.ts === latestTs);
+      const codecSignature = codec => [
+        codec.name, codec.rate, codec.fmtp || '',
+        codec.isAMR ? 1 : 0, codec.isWB ? 1 : 0,
+        codec.isDTMF ? 1 : 0
+      ].join('|');
+      const signatures = new Set(latest.map(c => codecSignature(c.codec)));
+
+      // A single dialog can still contain conflicting same-time media
+      // descriptions (e.g. duplicate m-lines). Do not pick one arbitrarily.
+      if (signatures.size !== 1){
+        g.sdpMatchStatus = 'ambiguous';
+        continue;
+      }
+
+      // This stream is not split into SDP negotiation epochs. If a later
+      // in-dialog SDP changes the mapping of this PT while the same RTP
+      // stream is still present, neither description safely describes the
+      // entire group; leave it to the payload heuristic instead.
+      const selectedSignature = signatures.values().next().value;
+      const renegotiated = exact.some(c =>
+        c.callId === latest[0].callId &&
+        Number.isFinite(c.ts) && Number.isFinite(g.lastTs) &&
+        c.ts > g.firstTs && c.ts <= g.lastTs &&
+        codecSignature(c.codec) !== selectedSignature);
+      if (renegotiated){
+        g.sdpMatchStatus = 'renegotiated-during-stream';
+        continue;
+      }
+
+      g.sdpMatch = latest[0];
       g.sdpMatchWhy = g.sdpMatch.why;
+      g.sdpMatchConfirmed = true;
+      g.sdpMatchStatus = 'confirmed';
+      continue;
     }
+
+    // Preserve weak matches for diagnostics only. Port/PT or PT-only
+    // coincidence is not sufficient to override payload-based AMR detection.
+    const weak = [];
+    for (const sm of sdpMedia){
+      if (sm.port !== g.dport && sm.port !== g.sport) continue;
+      for (const codec of (sm.codecs || [])){
+        if (codec.pt === g.pt){
+          weak.push({
+            sm, codec, why: 'port+pt (no addr match)',
+            callId: sm.callId || (sm.sip && sm.sip.callId) || '',
+            ts: sm.sip && sm.sip.ts
+          });
+        }
+      }
+    }
+    if (!weak.length){
+      for (const sm of sdpMedia){
+        for (const codec of (sm.codecs || [])){
+          if (codec.pt === g.pt){
+            weak.push({
+              sm, codec, why: 'pt only',
+              callId: sm.callId || (sm.sip && sm.sip.callId) || '',
+              ts: sm.sip && sm.sip.ts
+            });
+          }
+        }
+      }
+    }
+    g.sdpCandidates = weak;
+    g.sdpMatchStatus = weak.length ? 'weak' : 'none';
   }
 }
-
 /* =====================================================================
    AMR MODE DETECTION (fallback when no SDP)
    ===================================================================== */
@@ -2005,41 +2082,73 @@ function analyzeRtpStreams(packets){
   const groups = new Map();
   for (const p of packets){
     if (!p.rtp) continue;
-    const key = p.rtp.ssrc + '|' + p.src + '|' + p.srcPort + '|' + p.dst + '|' + p.dstPort + '|' + p.rtp.pt;
+
+    // Keep each payload type separate for codec classification and AMR
+    // extraction, while recording the shared SSRC/5-tuple transport flow.
+    const flowKey = p.rtp.ssrc + '|' + p.src + '|' + p.srcPort + '|' + p.dst + '|' + p.dstPort;
+    const key = flowKey + '|' + p.rtp.pt;
     if (!groups.has(key)){
       groups.set(key, {
-        key, ssrc: p.rtp.ssrc,
+        key, flowKey, ssrc: p.rtp.ssrc,
         src: p.src, dst: p.dst, sport: p.srcPort, dport: p.dstPort,
-        pt: p.rtp.pt, packets: [], firstTs: p.ts
+        pt: p.rtp.pt, packets: []
       });
     }
     groups.get(key).packets.push(p);
   }
+
   const out = [];
   for (const g of groups.values()){
+    // Offline PCAP analysis: use capture-time order, not sequence-number
+    // order, so duplicates and reordered arrivals remain observable.
     g.packets.sort((a, b) => a.ts - b.ts);
-    let prev = g.packets[0].rtp.seq, ext = prev;
+
+    let prev = g.packets[0].rtp.seq;
+    let ext = prev;
     g.packets[0].extSeq = ext;
     for (let i = 1; i < g.packets.length; i++){
-      const s = g.packets[i].rtp.seq;
-      let d = s - prev;
-      if (d < -32768) d += 65536;
-      else if (d > 32768) d -= 65536;
-      ext += d;
+      const seq = g.packets[i].rtp.seq;
+      let delta = seq - prev;
+      if (delta < -32768) delta += 65536;
+      else if (delta > 32768) delta -= 65536;
+      ext += delta;
       g.packets[i].extSeq = ext;
-      prev = s;
+      prev = seq;
     }
+
     let minSeq = g.packets[0].extSeq, maxSeq = minSeq;
+    let highestSeen = -Infinity;
+    const seen = new Set();
+    let duplicates = 0, outOfOrder = 0;
+
     for (const p of g.packets){
-      if (p.extSeq < minSeq) minSeq = p.extSeq;
-      if (p.extSeq > maxSeq) maxSeq = p.extSeq;
+      const seq = p.extSeq;
+      if (seq < minSeq) minSeq = seq;
+      if (seq > maxSeq) maxSeq = seq;
+
+      // Count each extended sequence number once. A duplicate must not
+      // conceal a genuinely missing RTP sequence number.
+      if (seen.has(seq)){
+        duplicates++;
+        continue;
+      }
+      seen.add(seq);
+      if (seq < highestSeen) outOfOrder++;
+      if (seq > highestSeen) highestSeen = seq;
     }
+
     g.minSeq = minSeq;
     g.maxSeq = maxSeq;
     g.expected = g.maxSeq - g.minSeq + 1;
-    g.lost = Math.max(0, g.expected - g.packets.length);
-    g.lossPct = g.expected ? (g.lost / g.expected * 100) : 0;
     g.count = g.packets.length;
+    g.uniqueCount = seen.size;
+    g.duplicates = duplicates;
+    g.outOfOrder = outOfOrder;
+    g.lost = Math.max(0, g.expected - g.uniqueCount);
+    g.lossPct = g.expected ? (g.lost / g.expected * 100) : 0;
+
+    // Derive the time bounds after sorting; do not depend on input order.
+    g.firstTs = g.packets[0].ts;
     g.lastTs = g.packets[g.packets.length - 1].ts;
     g.arrivalSpan = g.lastTs - g.firstTs;
     out.push(g);
@@ -2047,13 +2156,12 @@ function analyzeRtpStreams(packets){
   out.sort((a, b) => b.count - a.count);
   return out;
 }
-
 /* =====================================================================
    STREAM CLASSIFICATION
    ===================================================================== */
 function classifyStream(g){
   const payloads = g.packets.slice(0, 200).map(p => p.rtp.payload);
-  const sdpCodec = g.sdpMatch ? g.sdpMatch.codec : null;
+  const sdpCodec = g.sdpMatchConfirmed && g.sdpMatch ? g.sdpMatch.codec : null;
   const isDTMFFromSdp = sdpCodec && sdpCodec.isDTMF;
   const isAMRFromSdp  = sdpCodec && sdpCodec.isAMR;
 
@@ -2474,15 +2582,15 @@ function render(fileName){
   }
   html += `</section>`;
 
-  html += `<section><h2>No SDP — Heuristic Detection <span class="badge">${heuristicGroup.length}</span></h2>`;
+  html += `<section><h2>Heuristic Detection (no confirmed SDP match) <span class="badge">${heuristicGroup.length}</span></h2>`;
   if (!heuristicGroup.length){
-    html += `<div class="card"><div class="hint">Every AMR stream had a usable SDP correlation.</div></div>`;
+    html += `<div class="card"><div class="hint">Every AMR stream had a unique, time-consistent SDP correlation.</div></div>`;
   } else {
     html += `<div class="warnbox">
       AMR mode (NB vs WB) and alignment (octet-aligned vs bandwidth-efficient) were
-      <b>inferred from the RTP payload structure</b> for the streams below — no matching
-      SDP was found for them. Check the confidence/evidence on each card before trusting
-      the output.
+      <b>inferred from the RTP payload structure</b> because no unique, time-consistent
+      SDP match could be confirmed. Weak port/PT matches and ambiguous dialog matches
+      are not treated as authoritative. Check the confidence/evidence on each card.
     </div>`;
     for (const g of heuristicGroup){
       idx++;
@@ -2512,11 +2620,21 @@ function render(fileName){
 function renderStreamCard(g, cls, i){
   const ext = cls.isWB ? 'awb' : 'amr';
 
-  const sdpLine = g.sdpMatch
+  const sdpLine = g.sdpMatchConfirmed && g.sdpMatch
     ? `<span class="tag ok">SDP: PT ${g.sdpMatch.codec.pt} ${esc(g.sdpMatch.codec.name)}</span>`
-    : (state.sdpMedia.length
-        ? '<span class="tag err">no SDP match</span>'
-        : '<span class="tag warn">SDP absent</span>');
+    : (g.sdpMatchStatus === 'ambiguous'
+        ? '<span class="tag err">SDP ambiguous</span>'
+        : g.sdpMatchStatus === 'weak'
+          ? '<span class="tag warn">SDP candidate only</span>'
+          : g.sdpMatchStatus === 'not-active-at-first-packet'
+            ? '<span class="tag warn">SDP not active at stream start</span>'
+            : g.sdpMatchStatus === 'renegotiated-during-stream'
+              ? '<span class="tag warn">SDP changed during stream</span>'
+              : g.sdpMatchStatus === 'missing-call-id'
+              ? '<span class="tag warn">SDP missing Call-ID</span>'
+              : (state.sdpMedia.length
+                  ? '<span class="tag err">no confirmed SDP match</span>'
+                  : '<span class="tag warn">SDP absent</span>'));
 
   const srcTag = cls.source === 'SDP'
     ? '<span class="tag info">mode from SDP</span>'
@@ -2568,6 +2686,7 @@ function renderStreamCard(g, cls, i){
       <dt>Clock</dt><dd>${cls.clock} Hz</dd>
       <dt>Frame size</dt><dd>${cls.frameSamples} samples (${(cls.frameSamples / cls.clock * 1000).toFixed(1)} ms)</dd>
       <dt>Media duration</dt><dd style="color:#a3e6b8">${fmtDur(cls.mediaDuration)}</dd>
+      <dt>RTP packet accounting</dt><dd>${g.uniqueCount} unique / ${g.count} captured · ${g.duplicates} duplicate · ${g.outOfOrder} out-of-order</dd>
       <dt>Lost packets</dt><dd>${g.lost} (${g.lossPct.toFixed(2)}%)</dd>
     </dl>
 
