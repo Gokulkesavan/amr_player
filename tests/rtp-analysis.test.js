@@ -32,7 +32,7 @@ const classifyStream = loadFunction(
   'classifyStream',
   'function classifyStream(g){',
   '\n/* =====================================================================\n   FRAME-TYPE STATISTICS',
-  { detectAMRMode: () => ({ confidence: 0, isWB: false, octetAlign: false, evidence: [] }) }
+  { detectAMRMode: () => ({ confidence: 90, isWB: true, octetAlign: true, evidence: ['synthetic AMR-WB payload evidence'] }) }
 );
 
 function rtpPacket(seq, ts, pt = 96, overrides = {}) {
@@ -67,7 +67,7 @@ function streamForSdp() {
     key: 'test', ssrc: 0x12345678,
     src: '192.0.2.10', dst: '198.51.100.20',
     sport: 30000, dport: 40000, pt: 96, firstTs: 20,
-    packets: []
+    packets: [{ rtp: { ts: 0, payload: new Uint8Array([0x00, 0x00]) } }]
   };
 }
 
@@ -128,7 +128,7 @@ test('latest preceding SDP in the same dialog is selected', () => {
   assert.equal(g.sdpMatch.codec.name, 'AMR-WB');
 });
 
-test('same exact media tuple advertised by different dialogs is ambiguous', () => {
+test('same exact media tuple advertised by different active dialogs is ambiguous', () => {
   const g = streamForSdp();
   correlateRTPToSDP([g], [
     sdp('call-a', 10, 'AMR'),
@@ -137,6 +137,17 @@ test('same exact media tuple advertised by different dialogs is ambiguous', () =
   assert.equal(g.sdpMatch, null);
   assert.equal(g.sdpMatchConfirmed, false);
   assert.equal(g.sdpMatchStatus, 'ambiguous');
+});
+
+test('a later dialog reusing the tuple does not invalidate an earlier active SDP', () => {
+  const g = streamForSdp();
+  correlateRTPToSDP([g], [
+    sdp('call-a', 10, 'AMR'),
+    sdp('call-b', 30, 'EVS')
+  ]);
+  assert.equal(g.sdpMatchConfirmed, true);
+  assert.equal(g.sdpMatch.callId, 'call-a');
+  assert.equal(g.sdpMatch.codec.name, 'AMR');
 });
 
 test('SDP first observed after RTP stream start is not used retroactively', () => {
@@ -168,8 +179,8 @@ test('unconfirmed SDP evidence cannot suppress payload-based classification', ()
   correlateRTPToSDP([g], [sdp('call-a', 10, 'EVS', '203.0.113.9', 40000)]);
   const cls = classifyStream(g);
   assert.equal(cls.source, 'inferred');
-  assert.equal(cls.codec, 'unknown');
-  assert.equal(cls.isAMR, false);
+  assert.equal(cls.codec, 'AMR-WB');
+  assert.equal(cls.isAMR, true);
 });
 
 test('confirmed non-AMR SDP remains authoritative over AMR-shaped payloads', () => {

@@ -1649,11 +1649,21 @@ function correlateRTPToSDP(streams, sdpMedia){
     if (exact.length){
       g.sdpCandidates = exact;
 
-      // RTP carries no SIP Call-ID. If more than one dialog advertises the
-      // same exact media endpoint/PT, the packet stream cannot be attributed
-      // safely to one dialog from these fields alone.
-      const callIds = new Set(exact.map(c => c.callId).filter(Boolean));
-      if (exact.some(c => !c.callId)){
+      // Only SDP observed by the first RTP packet can describe this stream.
+      // Later dialogs that happen to reuse the same tuple must not make an
+      // already-started stream ambiguous.
+      const prior = exact.filter(c =>
+        Number.isFinite(c.ts) && Number.isFinite(g.firstTs) && c.ts <= g.firstTs);
+      if (!prior.length){
+        g.sdpMatchStatus = 'not-active-at-first-packet';
+        continue;
+      }
+
+      // RTP carries no SIP Call-ID. If multiple dialogs advertised the same
+      // exact media endpoint/PT before this stream began, the packet stream
+      // cannot be attributed safely to one dialog from these fields alone.
+      const callIds = new Set(prior.map(c => c.callId).filter(Boolean));
+      if (prior.some(c => !c.callId)){
         g.sdpMatchStatus = 'missing-call-id';
         continue;
       }
@@ -1662,16 +1672,8 @@ function correlateRTPToSDP(streams, sdpMedia){
         continue;
       }
 
-      // Use only SDP already observed by the time this RTP stream starts.
-      // Among repeated offer/answer or re-INVITE records in the same dialog,
-      // the latest preceding SDP is the active candidate for this stream.
-      const prior = exact.filter(c =>
-        Number.isFinite(c.ts) && Number.isFinite(g.firstTs) && c.ts <= g.firstTs);
-      if (!prior.length){
-        g.sdpMatchStatus = 'not-active-at-first-packet';
-        continue;
-      }
-
+      // Within the one identifiable dialog, the latest preceding SDP is
+      // the active candidate (offer/answer or re-INVITE).
       const latestTs = Math.max(...prior.map(c => c.ts));
       const latest = prior.filter(c => c.ts === latestTs);
       const signatures = new Set(latest.map(c => [
