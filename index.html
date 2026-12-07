@@ -1891,7 +1891,7 @@ function detectAMRMode(packets){
       const okRate=denom?okPackets/denom:0;
       const cleanRate=okPackets?cleanPackets/okPackets:0;
       const tsRate=tsChecked?tsMatched/tsChecked:null;
-      const minimumPackets=Math.min(3,denom);
+      const minimumPackets=3;
       const timestampConsistent=tsChecked<2 || tsRate>=0.80;
       const accepted=denom>0 && okPackets>=minimumPackets &&
         okRate>=0.80 && cleanRate>=0.99 && timestampConsistent;
@@ -1930,7 +1930,7 @@ function detectAMRMode(packets){
   }
   if(!best.accepted){
     ev.push('heuristic confidence gate not met: require at least '+best.minimumPackets+
-            ' valid packet(s), 80% stream agreement and consistent padding/timestamps');
+            ' valid packets, 80% stream agreement and consistent padding/timestamps');
   }
   const sortedFT=Object.entries(best.ftHist).sort((a,b)=>b[1]-a[1]);
   if(sortedFT.length){

@@ -168,13 +168,24 @@ test('static payload type without SDP cannot be promoted to AMR', () => {
   assert.match(result.evidence.join(' '), /outside the dynamic RTP\/AVP range/i);
 });
 
-test('random dynamic-PT payloads fail strict AMR stream agreement', () => {
+test('random dynamic-PT payloads fail strict AMR stream agreement at 20 and 160 bytes', () => {
   let seed = 0x12345678;
   const randomByte = () => { seed = (1664525 * seed + 1013904223) >>> 0; return seed >>> 24; };
-  for (let run=0; run<40; run++) {
-    const stream = Array.from({length:12},(_,i)=>
-      packet(Uint8Array.from({length:160},randomByte),i+1,i*160));
-    assert.equal(api.detectAMRMode(stream).accepted,false,'random stream '+run);
+  for (const payloadLength of [20, 160]) {
+    for (let run=0; run<40; run++) {
+      const stream = Array.from({length:12},(_,i)=>
+        packet(Uint8Array.from({length:payloadLength},randomByte),i+1,i*160));
+      assert.equal(api.detectAMRMode(stream).accepted,false,
+        payloadLength+'-byte random stream '+run);
+    }
+  }
+});
+
+test('one- and two-packet no-SDP samples do not pass heuristic probation', () => {
+  const payload = makeOA(makeFrames(false,[0]));
+  for (const packetCount of [1,2]) {
+    const stream = Array.from({length:packetCount},(_,i)=>packet(payload,i+1,i*160));
+    assert.equal(api.detectAMRMode(stream).accepted,false);
   }
 });
 
