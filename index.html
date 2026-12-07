@@ -1766,191 +1766,181 @@ class BitReader {
   get remaining(){ return this.total - this.pos; }
 }
 
+function isValidAmrFrameType(ft, isWB){
+  return isWB ? (ft <= 9 || ft === 14 || ft === 15) : (ft <= 8 || ft === 15);
+}
+function invalidAmrPayload(){
+  return { frames: [], ok: false, leftoverBits: null };
+}
+function hasZeroOctetPadding(bytes, nbits){
+  const remainder = nbits & 7;
+  if (!remainder || !bytes.length) return true;
+  return (bytes[bytes.length - 1] & ((1 << (8 - remainder)) - 1)) === 0;
+}
 function parseAMROctetAligned(payload, isWB){
   const BITS = isWB ? AMR_WB_BITS : AMR_NB_BITS;
-  const frames = [];
-  if (!payload.length) return { frames, ok: true, leftoverBits: 0 };
+  if (!payload || payload.length < 2) return invalidAmrPayload();
   const cmr = (payload[0] >> 4) & 0x0F;
-  if ((payload[0] & 0x0F) !== 0) return { frames, ok: false, leftoverBits: null };
-  let off = 1;
-  while (off < payload.length){
-    const toc = payload[off];
+  if ((payload[0] & 0x0F) !== 0) return invalidAmrPayload();
+
+  // RFC 4867: read the complete ToC before consuming speech data.
+  const tocEntries = [];
+  let off = 1, hasMore = true;
+  while (hasMore){
+    if (off >= payload.length || tocEntries.length >= 64) return invalidAmrPayload();
+    const toc = payload[off++];
     const f = (toc >> 7) & 1;
     const ft = (toc >> 3) & 0x0F;
     const q = (toc >> 2) & 1;
-    if ((toc & 0x03) !== 0) return { frames, ok: false, leftoverBits: null };
-    if (ft > 15) return { frames, ok: false, leftoverBits: null };
-    if (ft === 14 && !isWB) return { frames, ok: false, leftoverBits: null };
-    off++;
-    const nbits = BITS[ft];
-    const nbytes = Math.ceil(nbits / 8);
-    if (off + nbytes > payload.length) return { frames, ok: false, leftoverBits: null };
-    frames.push({
-      cmr, f, ft, q,
-      speech: payload.subarray(off, off + nbytes),
-      nbits
-    });
-    off += nbytes;
-    if (f) break;
+    if ((toc & 0x03) !== 0 || !isValidAmrFrameType(ft, isWB)) return invalidAmrPayload();
+    tocEntries.push({ f, ft, q, nbits: BITS[ft] });
+    hasMore = f === 1;
   }
-  // Bytes left over after the last frame. Octet-aligned framing has no
-  // reason to leave more than 0 bytes here — anything left over means
-  // this candidate stopped early and is suspect, not just "padding".
-  return { frames, ok: true, leftoverBits: (payload.length - off) * 8 };
-}
 
+  const frames = [];
+  for (const entry of tocEntries){
+    const nbytes = Math.ceil(entry.nbits / 8);
+    if (off + nbytes > payload.length) return invalidAmrPayload();
+    const speech = payload.subarray(off, off + nbytes);
+    if (!hasZeroOctetPadding(speech, entry.nbits)) return invalidAmrPayload();
+    frames.push({ cmr, f: entry.f, ft: entry.ft, q: entry.q, speech, nbits: entry.nbits });
+    off += nbytes;
+  }
+  // CRC, robust sorting and interleaving are handled as unsupported SDP modes.
+  if (off !== payload.length) return invalidAmrPayload();
+  return { frames, ok: true, leftoverBits: 0 };
+}
 function parseAMRBandwidthEfficient(payload, isWB){
   const BITS = isWB ? AMR_WB_BITS : AMR_NB_BITS;
-  const frames = [];
-  if (payload.length < 2) return { frames, ok: false, leftoverBits: null };
+  if (!payload || payload.length < 2) return invalidAmrPayload();
   const br = new BitReader(payload);
+
   try {
     const cmr = br.read(4);
-    let f = br.read(1);
-    while (true){
+    const tocEntries = [];
+    let hasMore = true;
+    while (hasMore){
+      if (tocEntries.length >= 64) return invalidAmrPayload();
+      const f = br.read(1);
       const ft = br.read(4);
       const q = br.read(1);
-      if (ft === 14 && !isWB) return { frames, ok: false, leftoverBits: null };
-      const nbits = BITS[ft];
-      let speech;
-      if (nbits > 0){
-        const out = new Uint8Array(Math.ceil(nbits / 8));
-        let bitpos = 0;
-        for (let i = 0; i < nbits; i++){
-          const bit = br.read(1);
-          if (bit) out[bitpos >> 3] |= 1 << (7 - (bitpos & 7));
-          bitpos++;
-        }
-        speech = out;
-      } else {
-        speech = new Uint8Array(0);
-      }
-      frames.push({ cmr, f, ft, q, speech, nbits });
-      if (f) break;
-      if (br.remaining < 10) break;
-      f = br.read(1);
+      if (!isValidAmrFrameType(ft, isWB)) return invalidAmrPayload();
+      tocEntries.push({ f, ft, q, nbits: BITS[ft] });
+      hasMore = f === 1;
     }
-  } catch(e){ return { frames, ok: false, leftoverBits: null }; }
-  // Bandwidth-efficient framing is bit-packed with no reserved padding of
-  // its own to validate against (unlike octet-aligned's zero-bits), so
-  // this is the only self-check available: a correct guess should leave
-  // at most a handful of bits (byte-alignment padding), never a big
-  // leftover chunk that just happened to fit inside the buffer.
-  return { frames, ok: true, leftoverBits: br.remaining };
 
+    const frames = [];
+    for (const entry of tocEntries){
+      const speech = new Uint8Array(Math.ceil(entry.nbits / 8));
+      for (let i = 0; i < entry.nbits; i++){
+        if (br.read(1)) speech[i >> 3] |= 1 << (7 - (i & 7));
+      }
+      frames.push({ cmr, f: entry.f, ft: entry.ft, q: entry.q, speech, nbits: entry.nbits });
+    }
+
+    const leftoverBits = br.remaining;
+    if (leftoverBits > 7) return invalidAmrPayload();
+    for (let i = 0; i < leftoverBits; i++){
+      if (br.read(1) !== 0) return invalidAmrPayload();
+    }
+    return { frames, ok: true, leftoverBits };
+  } catch(e){
+    return invalidAmrPayload();
+  }
 }
-
 function detectAMRMode(packets){
-  let best = null;
   const results = [];
   const sample = packets.slice(0, 200);
 
   for (const isWB of [true, false]){
-    const frameSamples = isWB ? 320 : 160;   // 20ms @ 16000Hz / 8000Hz
+    const frameSamples = isWB ? 320 : 160;
     for (const octetAlign of [true, false]){
-      let totalFrames = 0, okPackets = 0, silentFrames = 0, speechFrames = 0;
-      let cleanPackets = 0;              // parsed AND left over only alignment padding
-      let tsChecked = 0, tsMatched = 0;  // RTP-timestamp cross-validation
-      const ftHist = {};
+      let totalFrames=0, okPackets=0, silentFrames=0, speechFrames=0;
+      let cleanPackets=0, tsChecked=0, tsMatched=0;
+      const ftHist={};
 
-      for (let i = 0; i < sample.length; i++){
-        const p = sample[i];
-        const payload = p.rtp.payload;
-        if (!payload || payload.length < 2) continue;
-        const r = octetAlign
-          ? parseAMROctetAligned(payload, isWB)
-          : parseAMRBandwidthEfficient(payload, isWB);
-        if (r.ok && r.frames.length > 0){
+      for(let i=0;i<sample.length;i++){
+        const p=sample[i], payload=p.rtp && p.rtp.payload;
+        if(!payload || payload.length<2) continue;
+        const parsed=octetAlign
+          ? parseAMROctetAligned(payload,isWB)
+          : parseAMRBandwidthEfficient(payload,isWB);
+
+        if(parsed.ok && parsed.frames.length){
           okPackets++;
-          if (r.leftoverBits != null && r.leftoverBits <= 7) cleanPackets++;
-          for (const f of r.frames){
+          if(parsed.leftoverBits!=null && parsed.leftoverBits<=7) cleanPackets++;
+          for(const frame of parsed.frames){
             totalFrames++;
-            ftHist[f.ft] = (ftHist[f.ft] || 0) + 1;
-            if (f.ft === 15) silentFrames++;
-            else if (f.ft !== 9 && f.ft !== 14) speechFrames++;
+            ftHist[frame.ft]=(ftHist[frame.ft]||0)+1;
+            if(frame.ft===15) silentFrames++;
+            else if(frame.ft!==(isWB?9:8) && frame.ft!==14) speechFrames++;
           }
-
-          /* Cross-check against the RTP timestamp of the very next packet,
-             but only when nothing was lost between them (extSeq is exactly
-             +1). This is a hard physical constraint rather than "did the
-             bytes happen to parse": whatever's actually inside a payload,
-             the sender's clock only advances in whole 20ms steps, so the
-             gap to the next packet must be an exact multiple of one
-             frame's sample count. We check divisibility rather than
-             requiring the delta to equal this payload's own decoded frame
-             count, because during DTX one SID packet can legitimately
-             cover several silent 20ms intervals at once. Wrong NB/WB
-             guesses use the wrong divisor and fail this far more often
-             than the right one does. */
-          const next = sample[i + 1];
-          if (next && typeof p.extSeq === 'number' && typeof next.extSeq === 'number' &&
-              next.extSeq === p.extSeq + 1){
-            const deltaTs = (next.rtp.ts - p.rtp.ts) >>> 0;
-            if (deltaTs > 0){
+          const next=sample[i+1];
+          if(next && typeof p.extSeq==='number' && typeof next.extSeq==='number' &&
+             next.extSeq===p.extSeq+1){
+            const deltaTs=(next.rtp.ts-p.rtp.ts)>>>0;
+            if(deltaTs>0 && deltaTs<=0x7FFFFFFF){
               tsChecked++;
-              if (deltaTs % frameSamples === 0) tsMatched++;
+              if(deltaTs%frameSamples===0) tsMatched++;
             }
           }
         }
       }
 
-      const denom     = Math.min(sample.length, 200);
-      const okRate     = denom ? okPackets / denom : 0;
-      const cleanRate  = okPackets ? cleanPackets / okPackets : 0;
-      const tsRate     = tsChecked ? tsMatched / tsChecked : null; // null = no consecutive data to judge by
+      const denom=sample.length;
+      const okRate=denom?okPackets/denom:0;
+      const cleanRate=okPackets?cleanPackets/okPackets:0;
+      const tsRate=tsChecked?tsMatched/tsChecked:null;
+      const minimumPackets=Math.min(3,denom);
+      const timestampConsistent=tsChecked<2 || tsRate>=0.80;
+      const accepted=denom>0 && okPackets>=minimumPackets &&
+        okRate>=0.80 && cleanRate>=0.99 && timestampConsistent;
+
+      let matchScore=okRate*60+cleanRate*20+(speechFrames>0?5:0);
+      if(tsRate!=null) matchScore+=tsRate*100;
+      const confidence=accepted
+        ? Math.min(100,Math.round(okRate*70+cleanRate*10+
+            (speechFrames>0?5:0)+(tsRate==null?0:tsRate*15)))
+        : Math.min(49,Math.round(okRate*40));
 
       results.push({
-        isWB, octetAlign, okRate, cleanRate, tsRate, tsChecked, tsMatched,
-        totalFrames, okPackets, silentFrames, speechFrames, ftHist
+        isWB,octetAlign,okRate,cleanRate,tsRate,tsChecked,tsMatched,
+        totalFrames,okPackets,silentFrames,speechFrames,ftHist,
+        matchScore,confidence,accepted,minimumPackets,timestampConsistent
       });
     }
   }
 
-  /* Two separate numbers on purpose:
-     - matchScore decides which of the 4 (isWB × octetAlign) candidates
-       wins, using every signal available, including the two strongest
-       ones bandwidth-efficient framing has no other way to get:
-       leftover-bit cleanliness and RTP-timestamp divisibility.
-     - confidence is what gets shown to the user and gates isAMR
-       detection elsewhere; it keeps the original okRate-based scale so
-       that gate's ">50" threshold keeps behaving the way it always has. */
-  for (const r of results){
-    let m = r.okRate * 60 + r.cleanRate * 20 + (r.speechFrames > 0 ? 5 : 0);
-    if (r.tsRate != null) m += r.tsRate * 100;
-    r.matchScore = m;
-    r.confidence = Math.min(100, Math.round(r.okRate * 100 + (r.speechFrames > 0 ? 5 : 0)));
-  }
-  results.sort((a, b) => b.matchScore - a.matchScore);
-  best = results[0];
-
-  const ev = [];
-  ev.push(`${best.okPackets}/${Math.min(sample.length, 200)} payloads parsed successfully ` +
-          `(${(best.okRate * 100).toFixed(0)}%)`);
-  ev.push(`${(best.cleanRate * 100).toFixed(0)}% of those left over only byte-alignment ` +
-          `padding after the last frame`);
-  if (best.tsRate != null){
-    ev.push(`RTP timestamp gaps matched a whole number of 20ms frames on ` +
-            `${best.tsMatched}/${best.tsChecked} consecutive, non-lost packet pairs ` +
-            `(${(best.tsRate * 100).toFixed(0)}%)`);
+  results.sort((a,b)=>b.matchScore-a.matchScore);
+  const best=results[0] || {
+    isWB:false,octetAlign:true,confidence:0,accepted:false,
+    okPackets:0,totalFrames:0,okRate:0,cleanRate:0,tsRate:null,
+    tsChecked:0,tsMatched:0,speechFrames:0,ftHist:{},minimumPackets:0
+  };
+  const ev=[];
+  ev.push(best.okPackets+'/'+sample.length+' payloads passed strict AMR framing validation ('+
+          (best.okRate*100).toFixed(0)+'%)');
+  ev.push((best.cleanRate*100).toFixed(0)+'% of successfully parsed payloads had valid padding');
+  if(best.tsRate!=null){
+    ev.push('RTP timestamp gaps matched whole 20ms frame intervals on '+
+            best.tsMatched+'/'+best.tsChecked+' consecutive packet pairs ('+
+            (best.tsRate*100).toFixed(0)+'%)');
   } else {
-    ev.push('not enough consecutive, non-lost packets to cross-check against RTP timestamps');
+    ev.push('insufficient consecutive packet pairs for RTP timestamp validation');
   }
-  const sortedFT = Object.entries(best.ftHist).sort((a, b) => b[1] - a[1]);
-  if (sortedFT.length){
-    ev.push('FT histogram: ' + sortedFT.slice(0, 6).map(([ft, n]) =>
-      `FT ${ft} × ${n}`).join(', '));
+  if(!best.accepted){
+    ev.push('heuristic confidence gate not met: require at least '+best.minimumPackets+
+            ' valid packet(s), 80% stream agreement and consistent padding/timestamps');
   }
-  if (best.ftHist[14] != null) ev.push('FT=14 observed (only valid for AMR-WB)');
-
+  const sortedFT=Object.entries(best.ftHist).sort((a,b)=>b[1]-a[1]);
+  if(sortedFT.length){
+    ev.push('FT histogram: '+sortedFT.slice(0,6).map(([ft,n])=>'FT '+ft+' × '+n).join(', '));
+  }
   return {
-    isWB: best.isWB,
-    octetAlign: best.octetAlign,
-    confidence: best.confidence,
-    evidence: ev,
-    all: results
+    isWB:best.isWB,octetAlign:best.octetAlign,confidence:best.confidence,
+    accepted:best.accepted,evidence:ev,all:results
   };
 }
-
 /* =====================================================================
    AMR FILE WRITER
    ===================================================================== */
@@ -1998,33 +1988,44 @@ function buildAMRFile(rtpPackets, isWB, octetAlign, frameSamples, opts = {}){
     lastSeq = p.extSeq;
   }
 
+  const MAX_GAP_FILL_FRAMES = 1500; // 30 seconds at 20 ms per AMR frame
   const stats = {
     packets: sorted.length, framesEmitted: 0,
     speechFrames: 0, sidFrames: 0, sidReplaced: 0,
     noDataFrames: 0, lostFrames: 0, parseErrors: 0,
-    duplicatesDropped: sortedAll.length - sorted.length
+    duplicatesDropped: sortedAll.length - sorted.length,
+    gapFillFramesInserted: 0, gapFillFramesOmitted: 0, gapFillCapped: 0,
+    timestampDiscontinuities: 0, gapFillLimitFrames: MAX_GAP_FILL_FRAMES
   };
 
+  let gapFillFramesRemaining = MAX_GAP_FILL_FRAMES;
   let prevTS = null;
   let prevFrameCount = 1; // how many codec frames the *previous* packet represented
   for (const p of sorted){
     const ts = p.rtp.ts;
 
     if (prevTS != null){
-      let d = (ts - prevTS) >>> 0;
-      /* A packet can legitimately carry more than one codec frame
-         (e.g. ptime=40 bundling two 20ms AMR frames per RTP packet).
-         The expected timestamp advance is prevFrameCount * frameSamples,
-         not a flat single frame — comparing against a flat single frame
-         inserted one bogus NO_DATA "click" after every bundled packet,
-         which is what was producing the near-constant crackling. */
-      const expected = prevFrameCount * frameSamples;
-      if (d > expected){
-        const slots = Math.max(0, Math.round(d / frameSamples) - prevFrameCount);
-        for (let i = 0; i < slots; i++){
-          out.push(0x78);
-          stats.noDataFrames++;
-          stats.framesEmitted++;
+      const deltaTs = (ts - prevTS) >>> 0;
+      if (deltaTs > 0x7FFFFFFF){
+        // A backwards timestamp jump is not a huge forward media gap.
+        stats.timestampDiscontinuities++;
+      } else {
+        const expected = prevFrameCount * frameSamples;
+        if (deltaTs > expected){
+          const missingSlots = Math.max(0,
+            Math.round(deltaTs / frameSamples) - prevFrameCount);
+          const fillSlots = Math.min(missingSlots, gapFillFramesRemaining);
+          if (fillSlots < missingSlots){
+            stats.gapFillCapped++;
+            stats.gapFillFramesOmitted += missingSlots - fillSlots;
+          }
+          for (let i = 0; i < fillSlots; i++){
+            out.push(0x78);
+            stats.noDataFrames++;
+            stats.framesEmitted++;
+          }
+          stats.gapFillFramesInserted += fillSlots;
+          gapFillFramesRemaining -= fillSlots;
         }
       }
     }
@@ -2049,7 +2050,7 @@ function buildAMRFile(rtpPackets, isWB, octetAlign, frameSamples, opts = {}){
         continue;
       }
 
-      const toc = (f.f << 7) | (f.ft << 3) | (f.q << 2);
+      const toc = (f.ft << 3) | (f.q << 2);
       out.push(toc);
       stats.framesEmitted++;
 
@@ -2159,6 +2160,16 @@ function analyzeRtpStreams(packets){
 /* =====================================================================
    STREAM CLASSIFICATION
    ===================================================================== */
+function getUnsupportedAmrFeatures(codec){
+  if (!codec || !codec.isAMR) return [];
+  const unsupported=[];
+  if ((codec.ch || 1)!==1) unsupported.push('multi-channel AMR');
+  if (codec.crc) unsupported.push('frame CRC');
+  if (codec.robustSorting) unsupported.push('robust sorting');
+  if (codec.interleaving!=null) unsupported.push('frame interleaving');
+  return unsupported;
+}
+
 function classifyStream(g){
   const payloads = g.packets.slice(0, 200).map(p => p.rtp.payload);
   const sdpCodec = g.sdpMatchConfirmed && g.sdpMatch ? g.sdpMatch.codec : null;
@@ -2203,12 +2214,22 @@ function classifyStream(g){
     };
   }
   
-    // detectAMRMode needs the packets themselves (not just raw payload
-    // bytes) so it can cross-check candidates against RTP timestamps and
-    // sequence continuity, not just whether the bytes happen to parse.
-    const detected = detectAMRMode(g.packets);
+  // Without a confirmed SDP mapping, only dynamic RTP/AVP payload types
+  // are eligible for AMR heuristic detection.
+  if (!sdpCodec && g.pt < 96){
+    return {
+      codec:'unknown',isAMR:false,isWB:false,isDTMF:false,
+      clock:8000,octetAlign:null,modeSet:null,fmtp:'',
+      source:'inferred',
+      evidence:['payload type '+g.pt+' is outside the dynamic RTP/AVP range; no SDP codec mapping']
+    };
+  }
+
+  // A single parseable payload is insufficient: strict framing must agree
+  // across the sample and any available RTP timestamp evidence.
+  const detected = detectAMRMode(g.packets);
   const isAMR = isAMRFromSdp || /^AMR/i.test(sdpCodec?.name || '') ||
-                detected.confidence > 50;
+                detected.accepted;
 
   if (!isAMR){
     return {
@@ -2248,19 +2269,47 @@ function classifyStream(g){
   const frameSamples = clock / 50;
 
 
-  const firstTS = g.packets[0].rtp.ts;
-  const lastTS  = g.packets[g.packets.length - 1].rtp.ts;
-  const tsSpan  = (lastTS - firstTS) >>> 0;
-  const mediaDuration = (tsSpan + frameSamples) / clock;
+  const unsupportedFeatures = isAMRFromSdp
+    ? getUnsupportedAmrFeatures(sdpCodec) : [];
+  const supportedForExtraction = unsupportedFeatures.length === 0;
+
+  const orderedPackets = g.packets.slice().sort((a,b)=>
+    (a.extSeq ?? a.rtp.seq)-(b.extSeq ?? b.rtp.seq));
+  const seenSeq = new Set();
+  let previousMediaTs=null, tsSpan=0, timestampDiscontinuities=0, lastFrameCount=1;
+  for(const packet of orderedPackets){
+    const sequence=typeof packet.extSeq==='number'?packet.extSeq:packet.rtp.seq;
+    if(seenSeq.has(sequence)) continue;
+    seenSeq.add(sequence);
+    if(previousMediaTs!=null){
+      const delta=(packet.rtp.ts-previousMediaTs)>>>0;
+      if(delta<=0x7FFFFFFF) tsSpan+=delta;
+      else timestampDiscontinuities++;
+    }
+    previousMediaTs=packet.rtp.ts;
+    const parsed=octetAlign
+      ? parseAMROctetAligned(packet.rtp.payload,isWB)
+      : parseAMRBandwidthEfficient(packet.rtp.payload,isWB);
+    if(parsed.ok && parsed.frames.length) lastFrameCount=parsed.frames.length;
+  }
+  const mediaDuration=(tsSpan+lastFrameCount*frameSamples)/clock;
+  if(timestampDiscontinuities){
+    evidence.push(timestampDiscontinuities+
+      ' backward RTP timestamp discontinuity/discontinuities ignored for duration');
+  }
+  if(unsupportedFeatures.length){
+    evidence.push('SDP negotiated unsupported AMR payload features: '+
+      unsupportedFeatures.join(', ')+'; extraction and playback disabled');
+  }
 
   return {
-    codec: isWB ? 'AMR-WB' : 'AMR',
-    isAMR: true, isWB, isDTMF: false,
-    clock, octetAlign, frameSamples, mediaDuration, tsSpan,
-    modeSet: sdpCodec ? sdpCodec.modeSet : null,
-    fmtp: sdpCodec ? sdpCodec.fmtp : '',
-    source, evidence,
-    sdpCodec
+    codec:isWB?'AMR-WB':'AMR',
+    isAMR:true,isWB,isDTMF:false,
+    clock,octetAlign,frameSamples,mediaDuration,tsSpan,timestampDiscontinuities,
+    supportedForExtraction,unsupportedFeatures,
+    modeSet:sdpCodec?sdpCodec.modeSet:null,
+    fmtp:sdpCodec?sdpCodec.fmtp:'',
+    source,evidence,sdpCodec
   };
 }
 
@@ -2268,6 +2317,9 @@ function classifyStream(g){
    FRAME-TYPE STATISTICS
    ===================================================================== */
 function countFrameTypes(g, cls){
+  if (cls.supportedForExtraction === false){
+    return { speech:0, sid:0, noData:0, lost:0, parseErr:g.packets.length, total:0, ftHist:{} };
+  }
   const SID_FT = cls.isWB ? 9 : 8;
   let speech = 0, sid = 0, noData = 0, lost = 0, parseErr = 0, total = 0;
   const ftHist = {};
@@ -2640,6 +2692,7 @@ function renderStreamCard(g, cls, i){
     ? '<span class="tag info">mode from SDP</span>'
     : '<span class="tag warn">mode inferred</span>';
 
+  const canExtract = cls.supportedForExtraction !== false;
   const ft = countFrameTypes(g, cls);
   const sidLabel = cls.isWB ? 'SID / comfort noise (FT 9)' : 'SID / comfort noise (FT 8)';
   const total = ft.total || 1;
@@ -2675,9 +2728,10 @@ function renderStreamCard(g, cls, i){
 
     <!-- === Buttons and status moved to the TOP of the card === -->
     <div class="actions" style="margin-top:0;margin-bottom:0">
-      <button class="btn ok" id="extract-${i}">Download stream-${i}.${ext}</button>
-      <button class="btn primary" id="convert-${i}">Decode &amp; Play</button>
+      <button class="btn ok" id="extract-${i}" ${canExtract ? '' : 'disabled'}>Download stream-${i}.${ext}</button>
+      <button class="btn primary" id="convert-${i}" ${canExtract ? '' : 'disabled'}>Decode &amp; Play</button>
     </div>
+    ${!canExtract ? '<div class="warnbox" style="margin-top:10px">AMR was identified from SDP, but this negotiated payload format is not supported by the current decoder path: ' + esc((cls.unsupportedFeatures || []).join(', ')) + '. Extraction and playback are disabled to avoid corrupt audio.</div>' : ''}
     <div id="report-${i}" style="margin-top:10px;font-size:12px"></div>
 
     <dl class="kv" style="margin-top:14px">
@@ -2754,6 +2808,10 @@ function hexLines(bytes){
 /* ---- Extract .amr / .awb ---- */
 function extractAMR(g, cls, idx){
   const rep = document.getElementById('report-' + idx);
+  if (cls.supportedForExtraction === false){
+    rep.innerHTML = '<div class="warnbox">This SDP-negotiated AMR payload format is not supported for extraction.</div>';
+    return;
+  }
   rep.innerHTML = '<span style="color:var(--muted)">Building file…</span>';
 
   try {
@@ -2778,6 +2836,8 @@ function extractAMR(g, cls, idx){
           ${built.stats.lostFrames ? '+ ' + built.stats.lostFrames + ' lost' : ''}<br>
         ${built.stats.parseErrors ? `<b style="color:var(--warn)">${built.stats.parseErrors} payloads failed to parse</b><br>` : ''}
         ${built.stats.duplicatesDropped ? `<b style="color:var(--warn)">${built.stats.duplicatesDropped} duplicate RTP packet(s) dropped</b><br>` : ''}
+        ${built.stats.gapFillCapped ? `<b style="color:var(--warn)">Synthetic gap fill capped at 30 seconds; ${built.stats.gapFillFramesOmitted} missing frame(s) were not synthesized</b><br>` : ''}
+        ${built.stats.timestampDiscontinuities ? `<b style="color:var(--warn)">${built.stats.timestampDiscontinuities} backward timestamp discontinuity/discontinuities ignored for gap filling</b><br>` : ''}
         Duration: <b>${fmtDur(totalDuration)}</b>
         (RTP timestamps say ${fmtDur(cls.mediaDuration)})
       </div>`;
@@ -2894,6 +2954,10 @@ function createInlinePlayer(pcm, sampleRate){
 /* ---- Decode locally (opencore-amr WASM) and offer inline playback + WAV download ---- */
 async function convertToWav(g, cls, idx){
   const rep = document.getElementById('report-' + idx);
+  if (cls.supportedForExtraction === false){
+    rep.innerHTML = '<div class="warnbox">This SDP-negotiated AMR payload format is not supported for playback.</div>';
+    return;
+  }
   const btn = document.getElementById('convert-' + idx);
   if (btn) btn.disabled = true;
 
@@ -3009,7 +3073,7 @@ document.addEventListener('drop', e => {
   function orderedStreams(){
     const amr = state.streams.filter(g => {
       const c = state.classifications.get(g.key);
-      return c && c.isAMR;
+      return c && c.isAMR && c.supportedForExtraction !== false;
     });
     const sdp = amr.filter(g => state.classifications.get(g.key).source === 'SDP');
     const heu = amr.filter(g => state.classifications.get(g.key).source !== 'SDP');
