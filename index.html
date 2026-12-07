@@ -1427,7 +1427,7 @@ function parseSipMessageText(text, kind){
 
   const msg = {
     kind, label, method, statusCode,
-    callId: (headers['call-id'] || [''])[0],
+    callId: (headers['call-id'] || headers['i'] || [''])[0],
     cseq, cseqNum: cseqM ? +cseqM[1] : null,
     from: (headers['from'] || [''])[0],
     to: (headers['to'] || [''])[0],
@@ -1676,16 +1676,32 @@ function correlateRTPToSDP(streams, sdpMedia){
       // the active candidate (offer/answer or re-INVITE).
       const latestTs = Math.max(...prior.map(c => c.ts));
       const latest = prior.filter(c => c.ts === latestTs);
-      const signatures = new Set(latest.map(c => [
-        c.codec.name, c.codec.rate, c.codec.fmtp || '',
-        c.codec.isAMR ? 1 : 0, c.codec.isWB ? 1 : 0,
-        c.codec.isDTMF ? 1 : 0
-      ].join('|')));
+      const codecSignature = codec => [
+        codec.name, codec.rate, codec.fmtp || '',
+        codec.isAMR ? 1 : 0, codec.isWB ? 1 : 0,
+        codec.isDTMF ? 1 : 0
+      ].join('|');
+      const signatures = new Set(latest.map(c => codecSignature(c.codec)));
 
       // A single dialog can still contain conflicting same-time media
       // descriptions (e.g. duplicate m-lines). Do not pick one arbitrarily.
       if (signatures.size !== 1){
         g.sdpMatchStatus = 'ambiguous';
+        continue;
+      }
+
+      // This stream is not split into SDP negotiation epochs. If a later
+      // in-dialog SDP changes the mapping of this PT while the same RTP
+      // stream is still present, neither description safely describes the
+      // entire group; leave it to the payload heuristic instead.
+      const selectedSignature = signatures.values().next().value;
+      const renegotiated = exact.some(c =>
+        c.callId === latest[0].callId &&
+        Number.isFinite(c.ts) && Number.isFinite(g.lastTs) &&
+        c.ts > g.firstTs && c.ts <= g.lastTs &&
+        codecSignature(c.codec) !== selectedSignature);
+      if (renegotiated){
+        g.sdpMatchStatus = 'renegotiated-during-stream';
         continue;
       }
 
@@ -2612,7 +2628,9 @@ function renderStreamCard(g, cls, i){
           ? '<span class="tag warn">SDP candidate only</span>'
           : g.sdpMatchStatus === 'not-active-at-first-packet'
             ? '<span class="tag warn">SDP not active at stream start</span>'
-            : g.sdpMatchStatus === 'missing-call-id'
+            : g.sdpMatchStatus === 'renegotiated-during-stream'
+              ? '<span class="tag warn">SDP changed during stream</span>'
+              : g.sdpMatchStatus === 'missing-call-id'
               ? '<span class="tag warn">SDP missing Call-ID</span>'
               : (state.sdpMedia.length
                   ? '<span class="tag err">no confirmed SDP match</span>'

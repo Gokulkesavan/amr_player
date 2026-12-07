@@ -55,7 +55,7 @@ function sdp(callId, ts, codecName = 'AMR', addr = '198.51.100.20', port = 40000
     callId, addr, port,
     sip: { callId, ts },
     codecs: [{
-      pt, name: codecName, rate: codecName === 'EVS' ? 16000 : 8000,
+      pt, name: codecName, rate: (codecName === 'EVS' || codecName === 'AMR-WB') ? 16000 : 8000,
       fmtp: '', isAMR: /^AMR/i.test(codecName), isWB: /AMR-WB/i.test(codecName),
       isDTMF: /telephone-event/i.test(codecName), octetAlign: true
     }]
@@ -66,10 +66,23 @@ function streamForSdp() {
   return {
     key: 'test', ssrc: 0x12345678,
     src: '192.0.2.10', dst: '198.51.100.20',
-    sport: 30000, dport: 40000, pt: 96, firstTs: 20,
+    sport: 30000, dport: 40000, pt: 96, firstTs: 20, lastTs: 25,
     packets: [{ rtp: { ts: 0, payload: new Uint8Array([0x00, 0x00]) } }]
   };
 }
+
+test('compact Call-ID header is retained for SDP dialog correlation', () => {
+  const parseSipMessageText = loadFunction(
+    'parseSipMessageText',
+    'function parseSipMessageText(text, kind){',
+    '\n/* =====================================================================\n   SIP over UDP'
+  );
+  const msg = parseSipMessageText(
+    'INVITE sip:user@example.test SIP/2.0\\r\\n i: compact-call-id\\r\\nCSeq: 1 INVITE\\r\\n\\r\\n',
+    'request'
+  );
+  assert.equal(msg.callId, 'compact-call-id');
+});
 
 test('sequence rollover is extended without false loss', () => {
   const g = oneStream([65534, 65535, 0, 1]);
@@ -148,6 +161,18 @@ test('a later dialog reusing the tuple does not invalidate an earlier active SDP
   assert.equal(g.sdpMatchConfirmed, true);
   assert.equal(g.sdpMatch.callId, 'call-a');
   assert.equal(g.sdpMatch.codec.name, 'AMR');
+});
+
+test('same-dialog PT remapping during the stream falls back to payload analysis', () => {
+  const g = streamForSdp();
+  g.lastTs = 40;
+  correlateRTPToSDP([g], [
+    sdp('call-a', 10, 'AMR'),
+    sdp('call-a', 30, 'EVS')
+  ]);
+  assert.equal(g.sdpMatch, null);
+  assert.equal(g.sdpMatchConfirmed, false);
+  assert.equal(g.sdpMatchStatus, 'renegotiated-during-stream');
 });
 
 test('SDP first observed after RTP stream start is not used retroactively', () => {
