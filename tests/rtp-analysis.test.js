@@ -75,10 +75,10 @@ test('compact Call-ID header is retained for SDP dialog correlation', () => {
   const parseSipMessageText = loadFunction(
     'parseSipMessageText',
     'function parseSipMessageText(text, kind){',
-    '\n/* =====================================================================\n   SIP over UDP'
+    '\n/* SIP over UDP:'
   );
   const msg = parseSipMessageText(
-    'INVITE sip:user@example.test SIP/2.0\\r\\n i: compact-call-id\\r\\nCSeq: 1 INVITE\\r\\n\\r\\n',
+    'INVITE sip:user@example.test SIP/2.0\r\n i: compact-call-id\r\nCSeq: 1 INVITE\r\n\r\n',
     'request'
   );
   assert.equal(msg.callId, 'compact-call-id');
