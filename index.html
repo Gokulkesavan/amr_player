@@ -1286,48 +1286,192 @@ function decodeAll(rawPackets){
 /* =====================================================================
    TCP REASSEMBLY (for SIP only)
    ===================================================================== */
+const MAX_TCP_STREAM_BYTES = 16 * 1024 * 1024;
+const MAX_TCP_REASSEMBLY_BYTES = 64 * 1024 * 1024;
+
 function reassembleTcpStreams(packets){
   const byKey = new Map();
   for (const p of packets){
-    if (!p.tcp || p.srcPort == null) continue;
+    if (!p.tcp || p.srcPort == null || p.dstPort == null) continue;
     const key = p.src + '|' + p.srcPort + '|' + p.dst + '|' + p.dstPort;
     if (!byKey.has(key)) byKey.set(key, []);
     byKey.get(key).push(p);
   }
+
   const streams = [];
-  byKey.forEach((arr, key) => {
-    arr.sort((a, b) => a.ts - b.ts);
-    let base = null;
-    for (const p of arr) if (p.tcp.flags & 0x02){ base = p.tcp.seq + 1; break; }
-    if (base == null){
-      const f = arr.find(p => p.tcp.payload.length);
-      if (!f) return;
-      base = f.tcp.seq;
+  const warnings = [];
+  const stats = {
+    connectionGenerations: 0, contiguousRuns: 0, duplicateSegments: 0,
+    conflictingRuns: 0, oversizedRuns: 0, memoryLimitedRuns: 0, allocatedBytes: 0
+  };
+  let allocatedBytes = 0;
+  let allocationLimitReached = false;
+
+  function emitRun(chunks, start, end, generation, key){
+    const size = end - start;
+    if (!size) return;
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_TCP_STREAM_BYTES){
+      stats.oversizedRuns++;
+      warnings.push('A TCP byte range exceeded the 16 MiB per-run limit and was skipped.');
+      return;
     }
-    const chunks = [];
-    const seen = new Set();
-    let maxEnd = 0;
-    for (const p of arr){
-      const pl = p.tcp.payload;
-      if (!pl.length) continue;
-      const off = ((p.tcp.seq - base) >>> 0);
-      if (off > 0x7FFFFFFF) continue;
-      const k = off + ':' + pl.length;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      chunks.push({ off, data: pl });
-      if (off + pl.length > maxEnd) maxEnd = off + pl.length;
+
+    // The data buffer and coverage bitmap share a bounded allocation budget.
+    // Missing sequence ranges are split into separate runs, never zero-filled.
+    const allocation = size * 2;
+    if (allocatedBytes + allocation > MAX_TCP_REASSEMBLY_BYTES){
+      stats.memoryLimitedRuns++;
+      allocationLimitReached = true;
+      warnings.push('TCP reassembly reached its 64 MiB memory budget; remaining runs were skipped.');
+      return;
     }
-    if (!maxEnd) return;
-    chunks.sort((a, b) => a.off - b.off);
-    const buf = new Uint8Array(maxEnd);
-    for (const c of chunks) buf.set(c.data, c.off);
-    streams.push({ src: arr[0].src, dst: arr[0].dst,
-      sport: arr[0].srcPort, dport: arr[0].dstPort,
-      bytes: buf, packets: arr, firstTs: arr[0].ts });
-  });
+
+    const bytes = new Uint8Array(size);
+    const written = new Uint8Array(size);
+    const byArrival = chunks.slice().sort((a, b) => a.ts - b.ts);
+    let conflict = false;
+    for (const chunk of byArrival){
+      const offset = chunk.off - start;
+      for (let i = 0; i < chunk.data.length; i++){
+        const at = offset + i;
+        if (written[at]){
+          if (bytes[at] !== chunk.data[i]) conflict = true;
+        } else {
+          bytes[at] = chunk.data[i];
+          written[at] = 1;
+        }
+      }
+    }
+
+    if (conflict){
+      stats.conflictingRuns++;
+      warnings.push('A TCP reassembly run contained conflicting overlapping bytes and was discarded.');
+      return;
+    }
+
+    allocatedBytes += allocation;
+    stats.allocatedBytes = allocatedBytes;
+    stats.contiguousRuns++;
+    let firstTs = Infinity, lastTs = -Infinity;
+    for (const chunk of chunks){
+      if (chunk.ts < firstTs) firstTs = chunk.ts;
+      if (chunk.ts > lastTs) lastTs = chunk.ts;
+    }
+    streams.push({
+      src: generation[0].src, dst: generation[0].dst,
+      sport: generation[0].srcPort, dport: generation[0].dstPort,
+      bytes, packets: generation, firstTs, lastTs,
+      baseOffset: start, connectionKey: key
+    });
+  }
+
+  for (const [key, arr] of byKey){
+    arr.sort((a, b) => a.ts - b.ts || (a.no || 0) - (b.no || 0));
+
+    // SYN starts a generation; same-ISN SYN retransmissions stay together.
+    // A changed ISN or a new SYN after FIN/RST starts a fresh generation.
+    const generations = [];
+    let active = null;
+    for (const packet of arr){
+      const flags = packet.tcp.flags || 0;
+      if (flags & 0x02){
+        if (active && (
+          active.closed ||
+          active.synSeq == null ||
+          active.synSeq !== packet.tcp.seq
+        )){
+          generations.push(active.packets);
+          active = null;
+        }
+        if (!active) active = { packets: [], synSeq: packet.tcp.seq, closed: false };
+      }
+      if (!active) active = { packets: [], synSeq: null, closed: false };
+      active.packets.push(packet);
+      if (flags & (0x01 | 0x04)) active.closed = true;
+    }
+    if (active && active.packets.length) generations.push(active.packets);
+
+    for (const generation of generations){
+      if (allocationLimitReached) break;
+      stats.connectionGenerations++;
+
+      let base = null;
+      for (const packet of generation){
+        if (packet.tcp.flags & 0x02){
+          base = (packet.tcp.seq + 1) >>> 0;
+          break;
+        }
+      }
+      if (base == null){
+        const firstPayload = generation.find(p => p.tcp.payload && p.tcp.payload.length);
+        if (!firstPayload) continue;
+        base = firstPayload.tcp.seq >>> 0;
+      }
+
+      const chunks = [];
+      const seen = new Map();
+      let generationConflict = false;
+      for (const packet of generation){
+        const data = packet.tcp.payload;
+        if (!data || !data.length) continue;
+        const offset = ((packet.tcp.seq - base) >>> 0);
+        if (offset > 0x7FFFFFFF) continue;
+        const end = offset + data.length;
+        if (!Number.isSafeInteger(end)) continue;
+
+        const signature = offset + ':' + data.length;
+        const previous = seen.get(signature);
+        if (previous){
+          let same = true;
+          for (let i = 0; i < data.length; i++){
+            if (previous[i] !== data[i]) { same = false; break; }
+          }
+          if (same){ stats.duplicateSegments++; continue; }
+          generationConflict = true;
+          continue;
+        }
+        seen.set(signature, data);
+        chunks.push({ off: offset, data, ts: packet.ts });
+      }
+
+      if (generationConflict){
+        stats.conflictingRuns++;
+        warnings.push('A TCP connection generation contained conflicting same-range retransmissions and was discarded.');
+        continue;
+      }
+      if (!chunks.length) continue;
+
+      chunks.sort((a, b) => a.off - b.off || a.ts - b.ts);
+      let run = [], runStart = 0, runEnd = 0;
+      for (const chunk of chunks){
+        const chunkEnd = chunk.off + chunk.data.length;
+        if (!run.length || chunk.off > runEnd){
+          if (run.length){
+            emitRun(run, runStart, runEnd, generation, key);
+            if (allocationLimitReached) break;
+          }
+          run = [chunk];
+          runStart = chunk.off;
+          runEnd = chunkEnd;
+        } else {
+          run.push(chunk);
+          runEnd = Math.max(runEnd, chunkEnd);
+        }
+      }
+      if (run.length && !allocationLimitReached){
+        emitRun(run, runStart, runEnd, generation, key);
+      }
+    }
+    if (allocationLimitReached) break;
+  }
+
+  streams.sort((a, b) => a.firstTs - b.firstTs);
+  streams.warnings = warnings;
+  streams.stats = stats;
   return streams;
 }
+
+
 
 /* =====================================================================
    SIP / SDP
@@ -1383,16 +1527,17 @@ function findPacketTs(stream, byteOffset){
   const arr = stream.packets.slice().sort((a, b) => a.ts - b.ts);
   if (!arr.length) return 0;
   let base = null;
-  for (const p of arr) if (p.tcp.flags & 0x02){ base = p.tcp.seq + 1; break; }
+  for (const p of arr) if (p.tcp.flags & 0x02){ base = (p.tcp.seq + 1) >>> 0; break; }
   if (base == null){
-    const f = arr.find(p => p.tcp.payload.length);
-    if (f) base = f.tcp.seq;
+    const f = arr.find(p => p.tcp.payload && p.tcp.payload.length);
+    if (f) base = f.tcp.seq >>> 0;
   }
   if (base == null) return arr[0].ts;
+  const absoluteOffset = (stream.baseOffset || 0) + byteOffset;
   for (const p of arr){
-    if (!p.tcp.payload.length) continue;
+    if (!p.tcp.payload || !p.tcp.payload.length) continue;
     const off = ((p.tcp.seq - base) >>> 0);
-    if (off <= byteOffset && byteOffset < off + p.tcp.payload.length) return p.ts;
+    if (off <= absoluteOffset && absoluteOffset < off + p.tcp.payload.length) return p.ts;
   }
   return arr[0].ts;
 }
@@ -1615,6 +1760,69 @@ function collectSdpMedia(sipMessages){
   return list;
 }
 
+function canonicalIpAddress(value){
+  let address = String(value == null ? '' : value).trim();
+  if (!address) return null;
+  if (address[0] === '[' && address[address.length - 1] === ']'){
+    address = address.slice(1, -1);
+  }
+  const slash = address.indexOf('/');
+  if (slash >= 0) address = address.slice(0, slash);
+  const zone = address.indexOf('%');
+  if (zone >= 0) address = address.slice(0, zone);
+
+  const parseV4 = text => {
+    const parts = text.split('.');
+    if (parts.length !== 4) return null;
+    const octets = [];
+    for (const part of parts){
+      if (!/^\d{1,3}$/.test(part)) return null;
+      const value = Number(part);
+      if (value < 0 || value > 255) return null;
+      octets.push(value);
+    }
+    return octets;
+  };
+
+  if (address.includes('.')){
+    if (!address.includes(':')){
+      const v4 = parseV4(address);
+      return v4 ? '4:' + v4.join('.') : null;
+    }
+    const split = address.lastIndexOf(':');
+    const v4 = parseV4(address.slice(split + 1));
+    if (!v4) return null;
+    const high = ((v4[0] << 8) | v4[1]).toString(16);
+    const low = ((v4[2] << 8) | v4[3]).toString(16);
+    address = address.slice(0, split + 1) + high + ':' + low;
+  } else if (!address.includes(':')){
+    return null;
+  }
+
+  address = address.toLowerCase();
+  const compression = address.indexOf('::');
+  if (compression !== address.lastIndexOf('::')) return null;
+
+  let groups;
+  if (compression >= 0){
+    const leftText = address.slice(0, compression);
+    const rightText = address.slice(compression + 2);
+    const left = leftText ? leftText.split(':') : [];
+    const right = rightText ? rightText.split(':') : [];
+    const zeros = 8 - left.length - right.length;
+    if (zeros < 1) return null;
+    groups = left.concat(Array(zeros).fill('0'), right);
+  } else {
+    groups = address.split(':');
+    if (groups.length !== 8) return null;
+  }
+
+  if (groups.length !== 8 || groups.some(group => !/^[0-9a-f]{1,4}$/.test(group))){
+    return null;
+  }
+  return '6:' + groups.map(group => parseInt(group, 16).toString(16).padStart(4, '0')).join('');
+}
+
 function correlateRTPToSDP(streams, sdpMedia){
   for (const g of streams){
     g.sdpMatch = null;
@@ -1626,12 +1834,14 @@ function correlateRTPToSDP(streams, sdpMedia){
     const exact = [];
     for (const sm of sdpMedia){
       if (!sm.addr || !Number.isFinite(sm.port) || sm.port <= 0) continue;
-      const addr = String(sm.addr).toLowerCase();
+      const addr = canonicalIpAddress(sm.addr);
+      const dstAddr = canonicalIpAddress(g.dst);
+      const srcAddr = canonicalIpAddress(g.src);
       let why = null;
 
-      if (addr === String(g.dst).toLowerCase() && sm.port === g.dport){
+      if (addr && dstAddr && addr === dstAddr && sm.port === g.dport){
         why = 'dst addr+port+pt';
-      } else if (addr === String(g.src).toLowerCase() && sm.port === g.sport){
+      } else if (addr && srcAddr && addr === srcAddr && sm.port === g.sport){
         why = 'src addr+port+pt';
       }
       if (!why) continue;

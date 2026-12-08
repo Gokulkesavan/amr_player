@@ -193,11 +193,11 @@ test('unsupported SDP payload options are identified for playback gating', () =>
   const crc = api.getUnsupportedAmrFeatures({
     isAMR:true,ch:1,crc:true,robustSorting:false,interleaving:null
   });
-  assert.deepEqual(crc,['frame CRC']);
+  assert.deepEqual(Array.from(crc),['frame CRC']);
   const stereo = api.getUnsupportedAmrFeatures({
     isAMR:true,ch:2,crc:false,robustSorting:false,interleaving:null
   });
-  assert.deepEqual(stereo,['multi-channel AMR']);
+  assert.deepEqual(Array.from(stereo),['multi-channel AMR']);
 });
 
 test('RTP timestamp wraparound remains a small forward delta', () => {
