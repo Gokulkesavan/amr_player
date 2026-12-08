@@ -1988,17 +1988,20 @@ function buildAMRFile(rtpPackets, isWB, octetAlign, frameSamples, opts = {}){
     lastSeq = p.extSeq;
   }
 
-  const MAX_GAP_FILL_FRAMES = 1500; // 30 seconds at 20 ms per AMR frame
+  const MAX_GAP_FILL_FRAMES = 1500;       // 30 seconds per RTP timestamp gap
+  const MAX_TOTAL_FILL_FRAMES = 360000;  // 2 hours cumulatively per stream
   const stats = {
     packets: sorted.length, framesEmitted: 0,
     speechFrames: 0, sidFrames: 0, sidReplaced: 0,
     noDataFrames: 0, lostFrames: 0, parseErrors: 0,
     duplicatesDropped: sortedAll.length - sorted.length,
     gapFillFramesInserted: 0, gapFillFramesOmitted: 0, gapFillCapped: 0,
-    timestampDiscontinuities: 0, gapFillLimitFrames: MAX_GAP_FILL_FRAMES
+    timestampDiscontinuities: 0,
+    gapFillLimitFrames: MAX_GAP_FILL_FRAMES,
+    gapFillTotalLimitFrames: MAX_TOTAL_FILL_FRAMES
   };
 
-  let gapFillFramesRemaining = MAX_GAP_FILL_FRAMES;
+  let gapFillFramesRemaining = MAX_TOTAL_FILL_FRAMES;
   let prevTS = null;
   let prevFrameCount = 1; // how many codec frames the *previous* packet represented
   for (const p of sorted){
@@ -2365,8 +2368,26 @@ const AMR_WB_FRAME_BYTES = [18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1
    synthesis, genuine comfort-noise reconstruction from SID frames, and
    genuine loss concealment on NO_DATA/lost frames, same as Wireshark's
    decode path. */
+const MAX_DECODED_AUDIO_SECONDS = 5 * 60;
+const AMR_FRAMES_PER_SECOND = 50;
+const MAX_DECODED_AMR_FRAMES = MAX_DECODED_AUDIO_SECONDS * AMR_FRAMES_PER_SECOND;
+
+function countAmrFramesForDecode(bytes, offset, sizes, maxFrames){
+  let count = 0;
+  while (offset < bytes.length){
+    const mode = (bytes[offset] >> 3) & 0x0F;
+    const frameSize = sizes[mode];
+    if (!frameSize || offset + frameSize > bytes.length) break;
+    count++;
+    if (count > maxFrames){
+      throw new Error('Browser WAV decoding is limited to 5 minutes per stream to protect memory. The AMR file is still available for external decoding.');
+    }
+    offset += frameSize;
+  }
+  return count;
+}
+
 async function decodeAmrToPCM(bytes){
-  const mod = await getAmrMod();
   let off, isWB;
   if (bytes.length > 8 && bytes[0]===0x23 && bytes[1]===0x21 && bytes[2]===0x41 &&
       bytes[3]===0x4D && bytes[4]===0x52 && bytes[5]===0x2D && bytes[6]===0x57 &&
@@ -2381,6 +2402,8 @@ async function decodeAmrToPCM(bytes){
 
   const sizes = isWB ? AMR_WB_FRAME_BYTES : AMR_NB_FRAME_BYTES;
   const sampleRate = isWB ? 16000 : 8000;
+  countAmrFramesForDecode(bytes, off, sizes, MAX_DECODED_AMR_FRAMES);
+  const mod = await getAmrMod();
   const h = isWB ? mod._amr_wb_create() : mod._amr_nb_create();
   let ptr = 0, cap = 0;
   const chunks = [];
@@ -2416,6 +2439,13 @@ async function decodeAmrToPCM(bytes){
 /* Minimal 16-bit PCM mono WAV encoder — no dependencies. */
 function encodeWavPCM16(float32, sampleRate){
   const n = float32.length;
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 ||
+      n > sampleRate * MAX_DECODED_AUDIO_SECONDS){
+    throw new Error('WAV encoding is limited to 5 minutes of audio.');
+  }
+  if (!Number.isSafeInteger(n) || 44 + n * 2 > 0xFFFFFFFF){
+    throw new Error('WAV output exceeds the supported RIFF file size.');
+  }
   const buf = new ArrayBuffer(44 + n * 2);
   const dv = new DataView(buf);
   const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
@@ -2836,7 +2866,7 @@ function extractAMR(g, cls, idx){
           ${built.stats.lostFrames ? '+ ' + built.stats.lostFrames + ' lost' : ''}<br>
         ${built.stats.parseErrors ? `<b style="color:var(--warn)">${built.stats.parseErrors} payloads failed to parse</b><br>` : ''}
         ${built.stats.duplicatesDropped ? `<b style="color:var(--warn)">${built.stats.duplicatesDropped} duplicate RTP packet(s) dropped</b><br>` : ''}
-        ${built.stats.gapFillCapped ? `<b style="color:var(--warn)">Synthetic gap fill capped at 30 seconds; ${built.stats.gapFillFramesOmitted} missing frame(s) were not synthesized</b><br>` : ''}
+        ${built.stats.gapFillCapped ? `<b style="color:var(--warn)">Synthetic gap fill reached its 30-second-per-gap or 2-hour-per-stream limit; ${built.stats.gapFillFramesOmitted} missing frame(s) were not synthesized</b><br>` : ''}
         ${built.stats.timestampDiscontinuities ? `<b style="color:var(--warn)">${built.stats.timestampDiscontinuities} backward timestamp discontinuity/discontinuities ignored for gap filling</b><br>` : ''}
         Duration: <b>${fmtDur(totalDuration)}</b>
         (RTP timestamps say ${fmtDur(cls.mediaDuration)})
@@ -2878,6 +2908,10 @@ function stopActivePlayer(){
 }
 
 function createInlinePlayer(pcm, sampleRate){
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 ||
+      pcm.length > sampleRate * MAX_DECODED_AUDIO_SECONDS){
+    throw new Error('Browser playback is limited to 5 minutes of audio.');
+  }
   const ctx = getAudioCtx();
   const buffer = ctx.createBuffer(1, pcm.length, sampleRate);
   buffer.getChannelData(0).set(pcm);
@@ -3112,15 +3146,63 @@ document.addEventListener('drop', e => {
     return wb.some(v => v !== wb[0]);
   }
 
+  const MAX_MIX_STREAMS = 8;
+  const MAX_MIX_DECODED_PCM_BYTES = 48 * 1024 * 1024;
+  const MAX_MIX_TIMELINE_SECONDS = 5 * 60;
+
+  function validateMixBounds(dec, rate){
+    if (!Array.isArray(dec) || dec.length < 2 || dec.length > MAX_MIX_STREAMS){
+      throw new Error('Conversation mixing supports 2 to 8 selected streams.');
+    }
+    if (!Number.isFinite(rate) || rate <= 0){
+      throw new Error('Invalid decoded audio sample rate.');
+    }
+
+    let t0 = Infinity;
+    for (const d of dec){
+      if (!d.g || !Number.isFinite(d.g.firstTs) || !d.pcm ||
+          !Number.isSafeInteger(d.pcm.length) || d.pcm.length < 0){
+        throw new Error('A selected stream has invalid capture-time or PCM metadata.');
+      }
+      t0 = Math.min(t0, d.g.firstTs);
+    }
+
+    let decodedBytes = 0;
+    let total = 0;
+    for (const d of dec){
+      if (d.pcm.length > rate * MAX_DECODED_AUDIO_SECONDS){
+        throw new Error('Each stream is limited to 5 minutes of decoded audio.');
+      }
+      decodedBytes += d.pcm.byteLength || d.pcm.length * 4;
+      if (decodedBytes > MAX_MIX_DECODED_PCM_BYTES){
+        throw new Error('The selected streams exceed the 48 MB decoded-PCM budget. Select fewer or shorter streams.');
+      }
+      d.off = Math.round((d.g.firstTs - t0) * rate);
+      const end = d.off + d.pcm.length;
+      if (!Number.isSafeInteger(d.off) || d.off < 0 || !Number.isSafeInteger(end)){
+        throw new Error('The combined RTP timeline is outside the supported range.');
+      }
+      total = Math.max(total, end);
+    }
+
+    if (total > rate * MAX_MIX_TIMELINE_SECONDS){
+      throw new Error('Conversation mixing is limited to a 5-minute combined timeline. Reduce the capture-time gap or select streams from the same call.');
+    }
+    return { total, decodedBytes };
+  }
+
   function refreshSelection(){
     const items = selectedItems();
     const cnt = document.getElementById('cmb-count');
     const btn = document.getElementById('cmb-go');
     const warn = document.getElementById('cmb-mismatch');
+    const limit = document.getElementById('cmb-limit');
     const bad = items.length >= 2 && codecMismatch(items);
-    if (cnt) cnt.textContent = items.length + ' selected';
-    if (btn) btn.disabled = items.length < 2 || bad;
+    const overLimit = items.length > MAX_MIX_STREAMS;
+    if (cnt) cnt.textContent = items.length + ' selected' + (overLimit ? ' (8 max)' : '');
+    if (btn) btn.disabled = items.length < 2 || bad || overLimit;
     if (warn) warn.hidden = !bad;
+    if (limit) limit.hidden = !overLimit;
     content.querySelectorAll('.cmb-pick input').forEach(cb => {
       const card = cb.closest('.card');
       if (card) card.classList.toggle('cmb-card-sel', cb.checked);
@@ -3132,6 +3214,10 @@ document.addEventListener('drop', e => {
     const out = document.getElementById('cmb-result');
     const btn = document.getElementById('cmb-go');
     if (items.length < 2 || codecMismatch(items)) return;
+    if (items.length > MAX_MIX_STREAMS){
+      out.innerHTML = '<div class="warnbox">Conversation mixing supports a maximum of 8 streams. Reduce the selection and try again.</div>';
+      return;
+    }
 
     btn.disabled = true;
     out.innerHTML = '<div class="infobox" id="cmb-status">Decoding streams…</div>';
@@ -3143,6 +3229,10 @@ document.addEventListener('drop', e => {
         status.textContent = `Decoding stream ${items[k].i} (${k + 1}/${items.length})…`;
         await new Promise(r => setTimeout(r, 0));
         dec.push(Object.assign({}, items[k], await decodeStream(items[k].g)));
+        const decodedBytes = dec.reduce((sum, item) => sum + item.pcm.byteLength, 0);
+        if (decodedBytes > MAX_MIX_DECODED_PCM_BYTES){
+          throw new Error('The selected streams exceed the 48 MB decoded-PCM budget. Select fewer or shorter streams.');
+        }
       }
 
       status.textContent = 'Mixing…';
@@ -3150,10 +3240,7 @@ document.addEventListener('drop', e => {
 
       /* All streams are the same codec (NB or WB), so they share one sample rate. */
       const rate = dec[0].sampleRate;
-      const t0 = Math.min(...dec.map(d => d.g.firstTs));
-      dec.forEach(d => { d.off = Math.round((d.g.firstTs - t0) * rate); });
-
-      const total = Math.max(...dec.map(d => d.off + d.pcm.length));
+      const { total } = validateMixBounds(dec, rate);
       const pcm = new Float32Array(total);
       for (const d of dec){
         for (let j = 0; j < d.pcm.length; j++) pcm[d.off + j] += d.pcm[j];
@@ -3219,8 +3306,10 @@ document.addEventListener('drop', e => {
       }
     } catch (e){
       console.error('Combine failed:', e);
+      decodedCache.clear();
       out.innerHTML = `<div class="errbox">Combine failed: ${esc(e && e.message ? e.message : String(e))}</div>`;
     } finally {
+      decodedCache.clear();
       refreshSelection();
     }
   }
@@ -3420,13 +3509,17 @@ document.addEventListener('drop', e => {
   function inject(){
     if (content.querySelector('#cmb-panel')) return;
     const order = orderedStreams();
-    if (order.length < 2) return;           // nothing to combine
+    const usable = order.filter(g => state.classifications.get(g.key).supportedForExtraction !== false);
+    const workspace = content.querySelector('.mix-workspace');
+    if (workspace && usable.length < 2) workspace.classList.add('no-stream-selector');
+    if (usable.length < 2) return;           // fewer than two playable AMR streams
 
     decodedCache.clear();
     if (lastUrl){ URL.revokeObjectURL(lastUrl); lastUrl = null; }
 
     /* Per-stream tick boxes, placed in each card's heading. */
     order.forEach((g, i0) => {
+      if (state.classifications.get(g.key).supportedForExtraction === false) return;
       const i = i0 + 1;
       const ex = document.getElementById('extract-' + i);
       const card = ex && ex.closest('.card');
@@ -3444,13 +3537,16 @@ document.addEventListener('drop', e => {
     panel.className = 'card cmb-panel';
     panel.id = 'cmb-panel';
     panel.innerHTML = `
-      <h3>Combine streams (conversation mix) <span class="tag info">${order.length} AMR streams available</span></h3>
+      <h3>Combine streams (conversation mix) <span class="tag info">${usable.length} AMR streams available</span></h3>
       <div class="hint" style="font-style:normal">
         Tick <b>Combine</b> on two or more streams below (for a normal call, both directions).
         They are mixed into one conversation on a shared timeline using capture timestamps.
       </div>
       <div class="warnbox" id="cmb-mismatch" hidden style="margin:10px 0 0">
         The selection mixes AMR-NB and AMR-WB. Select streams of the same codec only.
+      </div>
+      <div class="warnbox" id="cmb-limit" hidden style="margin:10px 0 0">
+        Select no more than 8 streams per mix. The browser enforces an aggregate decoded-memory budget.
       </div>
       <div class="actions">
         <button class="btn" id="cmb-all" type="button">Select all</button>
