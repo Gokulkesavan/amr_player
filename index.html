@@ -2227,7 +2227,7 @@ function buildAMRFile(rtpPackets, isWB, octetAlign, frameSamples, opts = {}){
         if (deltaTs > expected){
           const missingSlots = Math.max(0,
             Math.round(deltaTs / frameSamples) - prevFrameCount);
-          const fillSlots = Math.min(missingSlots, gapFillFramesRemaining);
+          const fillSlots = Math.min(missingSlots, MAX_GAP_FILL_FRAMES, gapFillFramesRemaining);
           if (fillSlots < missingSlots){
             stats.gapFillCapped++;
             stats.gapFillFramesOmitted += missingSlots - fillSlots;

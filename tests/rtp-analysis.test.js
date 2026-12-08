@@ -22,10 +22,17 @@ const analyzeRtpStreams = loadFunction(
   '\n/* =====================================================================\n   STREAM CLASSIFICATION'
 );
 
+const canonicalIpAddress = loadFunction(
+  'canonicalIpAddress',
+  'function canonicalIpAddress(value){',
+  'function correlateRTPToSDP'
+);
+
 const correlateRTPToSDP = loadFunction(
   'correlateRTPToSDP',
   'function correlateRTPToSDP(streams, sdpMedia){',
-  '\n/* =====================================================================\n   AMR MODE DETECTION'
+  '\n/* =====================================================================\n   AMR MODE DETECTION',
+  { canonicalIpAddress }
 );
 
 const classifyStream = loadFunction(

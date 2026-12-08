@@ -64,7 +64,7 @@ test('sparse TCP sequence ranges are separate contiguous runs, not zero-filled',
     segment(3001 + farOffset, 0x18, 'BYE', 1)
   ]);
   assert.equal(streams.length, 2);
-  assert.deepEqual(streams.map(s => s.bytes.length), [6, 3]);
+  assert.deepEqual(Array.from(streams, s => s.bytes.length), [6, 3]);
   assert.equal(streams[0].baseOffset, 0);
   assert.equal(streams[1].baseOffset, farOffset);
   assert.equal(bytes(streams[0]), 'INVITE');

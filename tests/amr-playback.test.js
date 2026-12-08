@@ -219,7 +219,7 @@ test('backward RTP timestamp jump does not synthesize audio', () => {
   assert.equal(built.stats.framesEmitted,2);
 });
 
-test('forward timestamp gap fill is capped globally at 30 seconds per stream', () => {
+test('forward timestamp gap fill is capped at 30 seconds per gap and 2 hours cumulatively', () => {
   const payload = makeOA(makeFrames(false,[0]));
   const fiveHoursAt8k = 5*60*60*8000;
   const built = api.buildAMRFile([
