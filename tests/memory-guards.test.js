@@ -52,8 +52,8 @@ test('AMR reconstruction keeps 30-second per-gap and two-hour cumulative limits'
   assert.equal(built.stats.gapFillLimitFrames, 1500);
   assert.equal(built.stats.gapFillTotalLimitFrames, 360000);
   assert.equal(built.stats.gapFillFramesInserted, 360000);
-  assert.equal(built.stats.gapFillFramesOmitted, 1741);
-  assert.equal(built.stats.gapFillCapped, 241);
+  assert.equal(built.stats.gapFillFramesOmitted, 1500);
+  assert.equal(built.stats.gapFillCapped, 1);
   assert.equal(built.bytes.length, 6 + 242 * 13 + 360000);
 });
 

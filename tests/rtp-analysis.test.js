@@ -39,7 +39,7 @@ const classifyStream = loadFunction(
   'classifyStream',
   'function classifyStream(g){',
   '\n/* =====================================================================\n   FRAME-TYPE STATISTICS',
-  { detectAMRMode: () => ({ accepted: true, confidence: 90, isWB: true, octetAlign: true, evidence: ['synthetic AMR-WB payload evidence'] }) }
+  { detectAMRMode: () => ({ accepted: true, confidence: 90, isWB: true, octetAlign: true, evidence: ['synthetic AMR-WB payload evidence'] }), parseAMROctetAligned: () => ({ ok: true, frames: [{ ft: 0 }] }) }
 );
 
 function rtpPacket(seq, ts, pt = 96, overrides = {}) {
