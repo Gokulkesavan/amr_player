@@ -18,7 +18,7 @@ function loadFunction(name, signature, endMarker, globals = {}) {
 
 const analyzeRtpStreams = loadFunction(
   'analyzeRtpStreams',
-  'function analyzeRtpStreams(packets){',
+  'function rtpPacketFingerprint(packet){',
   '\n/* =====================================================================\n   STREAM CLASSIFICATION'
 );
 
