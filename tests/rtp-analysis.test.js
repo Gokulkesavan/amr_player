@@ -123,6 +123,53 @@ test('same SSRC and transport flow retain separate payload-type streams', () => 
   assert.notEqual(groups[0].key, groups[1].key);
 });
 
+test('matching RTP evidence across SBC endpoints is one logical stream', () => {
+  const first = [100, 101, 102].map((seq, i) => rtpPacket(seq, i));
+  const mirrored = [100, 101, 102].map((seq, i) => rtpPacket(seq, i, 96, {
+    src: '203.0.113.10', dst: '203.0.113.20',
+    srcPort: 51000, dstPort: 52000
+  }));
+  const groups = analyzeRtpStreams(first.concat(mirrored));
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].transportLegs.length, 2);
+  assert.equal(groups[0].count, 3);
+  assert.equal(groups[0].capturedCount, 6);
+  assert.equal(groups[0].transportCopies, 3);
+  assert.equal(groups[0].lost, 0);
+});
+
+test('SSRC reuse without matching RTP packet evidence remains separate', () => {
+  const first = [100, 101, 102].map((seq, i) => rtpPacket(seq, i));
+  const unrelated = [500, 501, 502].map((seq, i) => rtpPacket(seq, i, 96, {
+    src: '203.0.113.10', dst: '203.0.113.20',
+    srcPort: 51000, dstPort: 52000
+  }));
+  assert.equal(analyzeRtpStreams(first.concat(unrelated)).length, 2);
+});
+
+test('mirrored correlation does not erase retransmissions within a transport leg', () => {
+  const first = [100, 101, 101, 102].map((seq, i) => rtpPacket(seq, i));
+  const mirrored = [100, 101, 102].map((seq, i) => rtpPacket(seq, i, 96, {
+    src: '203.0.113.10', dst: '203.0.113.20',
+    srcPort: 51000, dstPort: 52000
+  }));
+  const g = analyzeRtpStreams(first.concat(mirrored))[0];
+  assert.equal(g.count, 4);
+  assert.equal(g.capturedCount, 7);
+  assert.equal(g.transportCopies, 3);
+  assert.equal(g.duplicates, 1);
+  assert.equal(g.lost, 0);
+});
+
+test('same SSRC on different payload types remains separate', () => {
+  const a = [rtpPacket(10, 0, 96)];
+  const b = [rtpPacket(10, 0, 101, {
+    src: '203.0.113.10', dst: '203.0.113.20',
+    srcPort: 51000, dstPort: 52000
+  })];
+  assert.equal(analyzeRtpStreams(a.concat(b)).length, 2);
+});
+
 test('time bounds use sorted capture timestamps, not input array order', () => {
   const g = analyzeRtpStreams([rtpPacket(101, 2), rtpPacket(100, 1)])[0];
   assert.equal(g.firstTs, 1);
