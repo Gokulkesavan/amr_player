@@ -2292,82 +2292,164 @@ function buildAMRFile(rtpPackets, isWB, octetAlign, frameSamples, opts = {}){
 /* =====================================================================
    RTP STREAM GROUPING
    ===================================================================== */
+function rtpPacketFingerprint(packet){
+  const payload = packet.rtp.payload || [];
+  let bytes = '';
+  for (let i = 0; i < payload.length; i++){
+    bytes += String.fromCharCode(payload[i]);
+  }
+  return packet.rtp.seq + '|' + packet.rtp.ts + '|' + payload.length + '|' + bytes;
+}
+
+/*
+ * Correlate transport legs only when packet-level evidence proves that they
+ * carry the same RTP stream. SSRC/PT are candidate selectors, never sufficient
+ * on their own. Exact sequence/timestamp/payload matches protect against
+ * merging unrelated calls that happen to reuse an SSRC.
+ */
+function transportFlowsAreMirrors(a, b){
+  if (a.ssrc !== b.ssrc || a.pt !== b.pt) return false;
+  const aCounts = new Map(), bCounts = new Map();
+  for (const p of a.packets){
+    const key = rtpPacketFingerprint(p);
+    aCounts.set(key, (aCounts.get(key) || 0) + 1);
+  }
+  for (const p of b.packets){
+    const key = rtpPacketFingerprint(p);
+    bCounts.set(key, (bCounts.get(key) || 0) + 1);
+  }
+  let overlap = 0;
+  for (const [key, count] of aCounts){
+    if (bCounts.has(key)) overlap += Math.min(count, bCounts.get(key));
+  }
+  const smaller = Math.min(aCounts.size, bCounts.size);
+  const required = Math.min(3, smaller);
+  return required >= 2 && overlap >= required &&
+    overlap / smaller >= 0.8;
+}
+
 function analyzeRtpStreams(packets){
-  const groups = new Map();
+  const flows = new Map();
   for (const p of packets){
     if (!p.rtp) continue;
-
-    // Keep each payload type separate for codec classification and AMR
-    // extraction, while recording the shared SSRC/5-tuple transport flow.
-    const flowKey = p.rtp.ssrc + '|' + p.src + '|' + p.srcPort + '|' + p.dst + '|' + p.dstPort;
+    const flowKey = p.rtp.ssrc + '|' + p.src + '|' + p.srcPort + '|' +
+                    p.dst + '|' + p.dstPort;
     const key = flowKey + '|' + p.rtp.pt;
-    if (!groups.has(key)){
-      groups.set(key, {
-        key, flowKey, ssrc: p.rtp.ssrc,
-        src: p.src, dst: p.dst, sport: p.srcPort, dport: p.dstPort,
-        pt: p.rtp.pt, packets: []
+    if (!flows.has(key)){
+      flows.set(key, {
+        key, flowKey, ssrc:p.rtp.ssrc, src:p.src, dst:p.dst,
+        sport:p.srcPort, dport:p.dstPort, pt:p.rtp.pt, packets:[]
       });
     }
-    groups.get(key).packets.push(p);
+    flows.get(key).packets.push(p);
   }
 
-  const out = [];
-  for (const g of groups.values()){
-    // Offline PCAP analysis: use capture-time order, not sequence-number
-    // order, so duplicates and reordered arrivals remain observable.
-    g.packets.sort((a, b) => a.ts - b.ts);
+  const legs = Array.from(flows.values());
+  for (const leg of legs) leg.packets.sort((a,b)=>a.ts-b.ts);
 
-    let prev = g.packets[0].rtp.seq;
-    let ext = prev;
-    g.packets[0].extSeq = ext;
-    for (let i = 1; i < g.packets.length; i++){
-      const seq = g.packets[i].rtp.seq;
-      let delta = seq - prev;
-      if (delta < -32768) delta += 65536;
-      else if (delta > 32768) delta -= 65536;
-      ext += delta;
-      g.packets[i].extSeq = ext;
-      prev = seq;
+  // Union only strongly evidenced mirrored transport legs.
+  const parent = legs.map((_,i)=>i);
+  const find = i => {
+    while (parent[i] !== i){ parent[i] = parent[parent[i]]; i = parent[i]; }
+    return i;
+  };
+  const unite = (a,b) => {
+    const ra=find(a), rb=find(b);
+    if (ra !== rb) parent[rb]=ra;
+  };
+  for (let i=0;i<legs.length;i++){
+    for (let j=i+1;j<legs.length;j++){
+      if (transportFlowsAreMirrors(legs[i],legs[j])) unite(i,j);
     }
+  }
 
-    let minSeq = g.packets[0].extSeq, maxSeq = minSeq;
-    let highestSeen = -Infinity;
-    const seen = new Set();
-    let duplicates = 0, outOfOrder = 0;
+  const clusters = new Map();
+  legs.forEach((leg,i)=>{
+    const root=find(i);
+    if (!clusters.has(root)) clusters.set(root,[]);
+    clusters.get(root).push(leg);
+  });
 
-    for (const p of g.packets){
-      const seq = p.extSeq;
-      if (seq < minSeq) minSeq = seq;
-      if (seq > maxSeq) maxSeq = seq;
-
-      // Count each extended sequence number once. A duplicate must not
-      // conceal a genuinely missing RTP sequence number.
-      if (seen.has(seq)){
-        duplicates++;
-        continue;
+  const out=[];
+  for (const cluster of clusters.values()){
+    const first=cluster[0];
+    const occurrences=new Map();
+    let capturedCount=0;
+    const transportLegs=cluster.map(leg=>{
+      capturedCount += leg.packets.length;
+      const perLeg=new Map();
+      for (const packet of leg.packets){
+        const fingerprint=rtpPacketFingerprint(packet);
+        if (!perLeg.has(fingerprint)) perLeg.set(fingerprint,[]);
+        perLeg.get(fingerprint).push(packet);
       }
-      seen.add(seq);
-      if (seq < highestSeen) outOfOrder++;
-      if (seq > highestSeen) highestSeen = seq;
+      for (const [fingerprint,items] of perLeg){
+        const current=occurrences.get(fingerprint);
+        if (!current || items.length>current.length){
+          occurrences.set(fingerprint,items.slice());
+        } else if (items.length===current.length){
+          // Keep the earliest capture copy as the canonical packet.
+          const merged=current.concat(items).sort((a,b)=>a.ts-b.ts);
+          occurrences.set(fingerprint,merged.slice(0,current.length));
+        }
+      }
+      return {
+        src:leg.src,dst:leg.dst,sport:leg.sport,dport:leg.dport,
+        packetCount:leg.packets.length,
+        firstTs:leg.packets.length?leg.packets[0].ts:null,
+        lastTs:leg.packets.length?leg.packets[leg.packets.length-1].ts:null
+      };
+    });
+
+    const logicalPackets=[];
+    for (const items of occurrences.values()) logicalPackets.push(...items);
+    logicalPackets.sort((a,b)=>a.ts-b.ts);
+    const g={
+      key:first.key, flowKey:first.flowKey, ssrc:first.ssrc,
+      src:first.src,dst:first.dst,sport:first.sport,dport:first.dport,
+      pt:first.pt, packets:logicalPackets, transportLegs,
+      capturedCount, transportCopies:capturedCount-logicalPackets.length
+    };
+
+    // Capture-time order preserves retransmissions and reordering evidence.
+    let prev=g.packets[0].rtp.seq, ext=prev;
+    g.packets[0].extSeq=ext;
+    for(let i=1;i<g.packets.length;i++){
+      const seq=g.packets[i].rtp.seq;
+      let delta=seq-prev;
+      if(delta < -32768) delta+=65536;
+      else if(delta > 32768) delta-=65536;
+      ext+=delta;
+      g.packets[i].extSeq=ext;
+      prev=seq;
     }
 
-    g.minSeq = minSeq;
-    g.maxSeq = maxSeq;
-    g.expected = g.maxSeq - g.minSeq + 1;
-    g.count = g.packets.length;
-    g.uniqueCount = seen.size;
-    g.duplicates = duplicates;
-    g.outOfOrder = outOfOrder;
-    g.lost = Math.max(0, g.expected - g.uniqueCount);
-    g.lossPct = g.expected ? (g.lost / g.expected * 100) : 0;
-
-    // Derive the time bounds after sorting; do not depend on input order.
-    g.firstTs = g.packets[0].ts;
-    g.lastTs = g.packets[g.packets.length - 1].ts;
-    g.arrivalSpan = g.lastTs - g.firstTs;
+    let minSeq=g.packets[0].extSeq,maxSeq=minSeq,highestSeen=-Infinity;
+    const seen=new Set();
+    let duplicates=0,outOfOrder=0;
+    for(const p of g.packets){
+      const seq=p.extSeq;
+      if(seq<minSeq) minSeq=seq;
+      if(seq>maxSeq) maxSeq=seq;
+      if(seen.has(seq)){duplicates++;continue;}
+      seen.add(seq);
+      if(seq<highestSeen) outOfOrder++;
+      if(seq>highestSeen) highestSeen=seq;
+    }
+    g.minSeq=minSeq; g.maxSeq=maxSeq;
+    g.expected=g.maxSeq-g.minSeq+1;
+    g.count=g.packets.length;
+    g.uniqueCount=seen.size;
+    g.duplicates=duplicates;
+    g.outOfOrder=outOfOrder;
+    g.lost=Math.max(0,g.expected-g.uniqueCount);
+    g.lossPct=g.expected?(g.lost/g.expected*100):0;
+    g.firstTs=g.packets[0].ts;
+    g.lastTs=g.packets[g.packets.length-1].ts;
+    g.arrivalSpan=g.lastTs-g.firstTs;
     out.push(g);
   }
-  out.sort((a, b) => b.count - a.count);
+  out.sort((a,b)=>b.count-a.count);
   return out;
 }
 /* =====================================================================
@@ -2962,7 +3044,8 @@ function renderStreamCard(g, cls, i){
     <h3>Stream ${i}
       <span class="tag">SSRC 0x${g.ssrc.toString(16).padStart(8, '0')}</span>
       <span class="tag">PT ${g.pt}</span>
-      <span class="tag">${g.count} pkts</span>
+      <span class="tag">${g.count} logical pkts</span>
+      ${g.transportLegs.length > 1 ? '<span class="tag info">' + g.transportLegs.length + ' transport legs correlated</span>' : ''}
       ${sdpLine} ${srcTag}
     </h3>
 
@@ -2975,15 +3058,16 @@ function renderStreamCard(g, cls, i){
     <div id="report-${i}" style="margin-top:10px;font-size:12px"></div>
 
     <dl class="kv" style="margin-top:14px">
-      <dt>Endpoints</dt><dd>${esc(g.src)}:${g.sport} ? ${esc(g.dst)}:${g.dport}</dd>
+      <dt>Representative path</dt><dd>${esc(g.src)}:${g.sport} → ${esc(g.dst)}:${g.dport}</dd>
       <dt>Codec</dt><dd>${esc(cls.codec)}</dd>
       <dt>Clock</dt><dd>${cls.clock} Hz</dd>
       <dt>Frame size</dt><dd>${cls.frameSamples} samples (${(cls.frameSamples / cls.clock * 1000).toFixed(1)} ms)</dd>
       <dt>Media duration</dt><dd style="color:#a3e6b8">${fmtDur(cls.mediaDuration)}</dd>
-      <dt>RTP packet accounting</dt><dd>${g.uniqueCount} unique / ${g.count} captured · ${g.duplicates} duplicate · ${g.outOfOrder} out-of-order</dd>
+      <dt>RTP packet accounting</dt><dd>${g.uniqueCount} unique / ${g.count} logical · ${g.capturedCount} captured across legs · ${g.transportCopies} mirrored copies excluded · ${g.duplicates} duplicate · ${g.outOfOrder} out-of-order</dd>
       <dt>Lost packets</dt><dd>${g.lost} (${g.lossPct.toFixed(2)}%)</dd>
     </dl>
 
+    ${g.transportLegs.length > 1 ? '<div class="panelbox" style="margin-top:12px"><h4>Correlated transport legs</h4>' + g.transportLegs.map((leg,index) => '<div class="frow"><span class="k">Leg ' + (index+1) + ' · ' + leg.packetCount + ' captured</span><span class="v">' + esc(leg.src) + ':' + leg.sport + ' → ' + esc(leg.dst) + ':' + leg.dport + '</span></div>').join('') + '<div class="hint" style="margin-top:7px;font-style:normal">Legs are grouped because their SSRC, PT and RTP sequence/timestamp/payload evidence match. Mirrored copies are excluded from logical media statistics and playback.</div></div>' : ''}
     <div class="grid2" style="margin-top:12px">
       <div class="panelbox">
         <h4>Mode &amp; Alignment</h4>
