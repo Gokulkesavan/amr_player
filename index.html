@@ -3890,7 +3890,7 @@ document.addEventListener('drop', e => {
     panel.classList.add('mix-sidebar-panel');
 
     const heading = panel.querySelector('h3');
-    if (heading) heading.innerHTML = 'Streams by SSRC <span class="tag info">' + legacyInputs.length + '</span>';
+    if (heading) heading.innerHTML = 'Logical RTP streams <span class="tag info">' + legacyInputs.length + '</span>';
 
     const hint = panel.querySelector('.hint');
     if (hint){
@@ -3900,7 +3900,7 @@ document.addEventListener('drop', e => {
 
     const detected = document.createElement('div');
     detected.className = 'mix-detected';
-    detected.textContent = 'v Detected streams (' + legacyInputs.length + ')';
+    detected.textContent = 'v Detected logical streams (' + legacyInputs.length + ')';
 
     const list = document.createElement('div');
     list.id = 'cmb-stream-list';
